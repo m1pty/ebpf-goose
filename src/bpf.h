@@ -11,7 +11,6 @@
 
 #include <uapi/linux/types.h>
 
-// 10 event types (0..9)
 typedef enum event_type {
     T_OPEN      =  0,
     T_CREATE    =  1,
@@ -26,7 +25,7 @@ typedef enum event_type {
     T_LSEEK     = 10,
     T_SCAN      = 11,
 
-    EVENT_TYPES,        // == 12
+    EVENT_TYPES,
 } event_type_t;
 
 // severity levels
@@ -38,35 +37,29 @@ typedef u8 severity_t;
 
 typedef struct event_flags {
     severity_t severity;       // event severity
-    u8 pattern_id;             // id of the pattern matched
-    u16 thresholds_crossed;    // bitmap of event_type (10 bits -> u16)
+    u8 pattern_id;             // id of the pattern matched 
+    u16 thresholds_crossed;    // bitmap of event_type
 } event_flags_t;
 
 #define TASK_COMM_LEN   16
 #define FILENAME_SIZE   64
 
 typedef u64 time_t;
+typedef u32 bitmap_t;
+typedef u16 counts_t;
 
 typedef struct event {
     time_t ts;
     u32 pid;
     event_type_t type;
     event_flags_t flags;
+    bitmap_t event_bitmap;
+
     char filename[FILENAME_SIZE];
     char comm[TASK_COMM_LEN];
 } event_t;
 
-// per-pid stats (ebpf-angel logic)
-typedef u32 bitmap_t;
-typedef u16 counts_t;
-
-typedef struct pidstat {
-    time_t last_reset_ts;
-    bitmap_t event_bitmap;
-    counts_t event_counts[EVENT_TYPES];
-    counts_t pattern_counts;
-} pidstat_t;
-
+// bitmap params
 #define BITMAP_INIT     0xFFFFFFFF
 #define BITS_PER_EVENT  4
 #define BITMAP_EVENTS   8
@@ -78,8 +71,15 @@ typedef struct event_pattern {
 
 #define MAX_PATTERNS    16
 
+typedef struct pidstat {
+    time_t last_reset_ts;
+    bitmap_t event_bitmap;
+    counts_t event_counts[EVENT_TYPES];
+    counts_t pattern_counts;
+} pidstat_t;
+
 typedef struct config {
     counts_t   thresholds[EVENT_TYPES];
-    time_t     reset_period_ns;   // IMPORTANT: u64
+    time_t     reset_period_ns;
     severity_t min_severity;
 } config_t;

@@ -5,34 +5,15 @@
 #include <uapi/linux/ptrace.h>
 #include <uapi/asm-generic/fcntl.h>
 
-/*
- * FIX (compile):
- * Kernel headers define macro `noinline` as __attribute__((__noinline__)),
- * but clang -target bpf (в вашем окружении) не понимает __noinline__ и падает.
- * Поэтому мы обязаны отключить kernel macro noinline перед использованием атрибута.
- *
- * Источник ошибки: expanded from macro 'noinline' -> __attribute__((__noinline__)) -> undeclared identifier '__noinline__'
- */
 #ifdef noinline
 #undef noinline
 #endif
-
-/*
- * ВАЖНО:
- * Мы НЕ используем BPF_NOINLINE на функциях, которые вызываются из tracepoints,
- * потому что в вашей связке BCC/LLVM это приводит к BPF-to-BPF calls и далее
- * к ошибке загрузки "unknown opcode 00" / "Invalid argument".
- *
- * При этом, чтобы не вернуться к verifier state explosion, мы оставляем
- * запрет unroll циклов через `#pragma clang loop unroll(disable)`.
- */
 
 BPF_ARRAY(config, config_t, 1);
 BPF_ARRAY(patterns, event_pattern_t, MAX_PATTERNS);
 BPF_HASH(pidstats, u32 /* tgid */, pidstat_t, 1024);
 BPF_RINGBUF_OUTPUT(events, 1 << 4);
 
-// fd->path
 struct enter_data {
     char filename[FILENAME_SIZE];
     u32 flags;
@@ -46,7 +27,7 @@ struct fd_key {
 };
 BPF_HASH(fd_paths, struct fd_key, struct enter_data, 16384);
 
-// --- helpers ---
+// helpers
 static __always_inline config_t *get_config() {
     int zero = 0;
     return config.lookup(&zero);
@@ -59,30 +40,24 @@ static __always_inline pidstat_t *get_stats(u32 *tgid) {
     return pidstats.lookup_or_try_init(tgid, &zero);
 }
 
-// filter on a *kernel/stack* string buffer (safe)
+
 static __always_inline int is_ignored_path_buf(const char buf[FILENAME_SIZE]) {
     if (buf[0] == 0) return 1;
     if (buf[0] != '/') return 0;
-
-    // "/proc"
-    if (buf[1]=='p' && buf[2]=='r' && buf[3]=='o' && buf[4]=='c' && (buf[5]=='/' || buf[5]==0))
-        return 1;
-    // "/sys"
-    if (buf[1]=='s' && buf[2]=='y' && buf[3]=='s' && (buf[4]=='/' || buf[4]==0))
-        return 1;
-    // "/run"
-    if (buf[1]=='r' && buf[2]=='u' && buf[3]=='n' && (buf[4]=='/' || buf[4]==0))
-        return 1;
-    // "/dev"
-    if (buf[1]=='d' && buf[2]=='e' && buf[3]=='v' && (buf[4]=='/' || buf[4]==0))
-        return 1;
+    if (buf[1]=='p' && buf[2]=='r' && buf[3]=='o' && buf[4]=='c' && (buf[5]=='/' || buf[5]==0)) return 1;
+    if (buf[1]=='s' && buf[2]=='y' && buf[3]=='s' && (buf[4]=='/' || buf[4]==0)) return 1;
+    if (buf[1]=='r' && buf[2]=='u' && buf[3]=='n' && (buf[4]=='/' || buf[4]==0)) return 1;
+    if (buf[1]=='d' && buf[2]=='e' && buf[3]=='v' && (buf[4]=='/' || buf[4]==0)) return 1;
 
     return 0;
 }
 
-// ebpf-angel update_stats (10 events)
-static __always_inline void update_stats(config_t *conf, event_type_t type,
-                                         const pidstat_t *curr, pidstat_t *updated) {
+static __always_inline void update_stats(
+    config_t *conf,
+    event_type_t type,
+    const pidstat_t *curr,
+    pidstat_t *updated
+) {
     __builtin_memcpy(updated, curr, sizeof(*updated));
 
     time_t now = bpf_ktime_get_ns();
@@ -111,16 +86,14 @@ static __always_inline void update_stats(config_t *conf, event_type_t type,
         default: break;
     }
 
-    updated->event_bitmap = (curr->event_bitmap << BITS_PER_EVENT) | (bitmap_t)type;
+    bitmap_t last_type = curr->event_bitmap & ((1u << BITS_PER_EVENT) - 1u);
+
+    if (last_type != (bitmap_t)type) {
+        updated->event_bitmap = (curr->event_bitmap << BITS_PER_EVENT) | (bitmap_t)type;
+    }
 }
 
-/*
- * FIX (verifier):
- * Запрещаем unroll обоих циклов, чтобы не возвращаться к verifier state explosion
- * вида "processed 1000001 insns (limit 1000000)" на цикле MAX_PATTERNS + patterns.lookup.
- *
- * Дополнительно: ключ для patterns.lookup используем u32, чтобы не плодить преобразования типов.
- */
+
 static __always_inline void analyze_stats(config_t *conf, pidstat_t *stats, event_flags_t *flags) {
     __builtin_memset(flags, 0, sizeof(*flags));
 
@@ -148,16 +121,19 @@ static __always_inline void analyze_stats(config_t *conf, pidstat_t *stats, even
     }
 }
 
-static __always_inline int submit_event(u32 tgid, event_type_t type,
-                                        event_flags_t flags,
-                                        const char buf[FILENAME_SIZE]) {
+static __always_inline int submit_event(
+    u32 tgid, event_type_t type,
+    event_flags_t flags,
+    bitmap_t bitmap_snapshot,
+    const char buf[FILENAME_SIZE])
+{
     event_t *event = events.ringbuf_reserve(sizeof(event_t));
     if (!event) return 1;
-
     event->ts = bpf_ktime_get_ns();
     event->pid = tgid;
     event->type = type;
     event->flags = flags;
+    event->event_bitmap = bitmap_snapshot;
 
     bpf_get_current_comm(&event->comm, TASK_COMM_LEN);
     __builtin_memcpy(event->filename, buf, FILENAME_SIZE);
@@ -166,8 +142,7 @@ static __always_inline int submit_event(u32 tgid, event_type_t type,
     return 0;
 }
 
-// Core: consumes *already safe* filename buffer (stack/kernel), applies ebpf-angel logic.
-// NOTE: оставляем inline, чтобы избежать BPF-to-BPF calls (в вашей связке они ломаются "unknown opcode 00").
+
 static __always_inline int update_and_submit_buf(event_type_t type, const char buf[FILENAME_SIZE]) {
     u32 tgid = (u32)(bpf_get_current_pid_tgid() >> 32);
 
@@ -181,6 +156,7 @@ static __always_inline int update_and_submit_buf(event_type_t type, const char b
 
     pidstat_t updated;
     update_stats(conf, type, curr, &updated);
+    bitmap_t bitmap_snapshot = updated.event_bitmap;
 
     event_flags_t flags;
     analyze_stats(conf, &updated, &flags);
@@ -188,7 +164,7 @@ static __always_inline int update_and_submit_buf(event_type_t type, const char b
     pidstats.update(&tgid, &updated);
 
     if (conf && flags.severity >= conf->min_severity) {
-        return submit_event(tgid, type, flags, buf);
+        return submit_event(tgid, type, flags, bitmap_snapshot, buf);
     }
     return 0;
 }
@@ -211,15 +187,13 @@ static __always_inline int update_and_submit_kstr(event_type_t type, const char 
     __builtin_memset(buf, 0, sizeof(buf));
     if (!kptr) return 0;
 
-    // If kptr is actually user ptr this will fail, but we only use this for safe sources.
     int ret = bpf_probe_read_kernel_str(buf, sizeof(buf), kptr);
     if (ret <= 0) return 0;
 
     return update_and_submit_buf(type, buf);
 }
 
-// --- tracepoints ---
-// open/openat enter/exit to bind fd->path
+// tracepoints
 
 TRACEPOINT_PROBE(syscalls, sys_enter_open) {
     u32 tgid = (u32)(bpf_get_current_pid_tgid() >> 32);
@@ -238,12 +212,10 @@ TRACEPOINT_PROBE(syscalls, sys_exit_open) {
     if (!data) return 0;
 
     if (fd >= 0) {
-        // store fd->path (kernel map memory)
         struct fd_key key = { .tgid = tgid, .fd = (u32)fd };
         fd_paths.update(&key, data);
 
         event_type_t type = (data->flags & O_CREAT) ? T_CREATE : T_OPEN;
-        // data->filename lives in map value => kernel memory => use kstr
         update_and_submit_kstr(type, data->filename);
     }
 
@@ -270,7 +242,6 @@ TRACEPOINT_PROBE(syscalls, sys_exit_openat) {
     if (fd >= 0) {
         struct fd_key key = { .tgid = tgid, .fd = (u32)fd };
         fd_paths.update(&key, data);
-
         event_type_t type = (data->flags & O_CREAT) ? T_CREATE : T_OPEN;
         update_and_submit_kstr(type, data->filename);
     }
@@ -289,7 +260,6 @@ TRACEPOINT_PROBE(syscalls, sys_enter_close) {
     return 0;
 }
 
-// pathname-available syscalls: use user wrapper
 TRACEPOINT_PROBE(syscalls, sys_enter_unlink) {
     return update_and_submit_user(T_DELETE, args->pathname);
 }
@@ -297,27 +267,32 @@ TRACEPOINT_PROBE(syscalls, sys_enter_unlinkat) {
     return update_and_submit_user(T_DELETE, args->pathname);
 }
 
+TRACEPOINT_PROBE(syscalls, sys_enter_rename) {
+    return update_and_submit_user(T_RENAME, args->newname);
+}
+
+TRACEPOINT_PROBE(syscalls, sys_enter_renameat) {
+    return update_and_submit_user(T_RENAME, args->newname);
+}
+
 TRACEPOINT_PROBE(syscalls, sys_enter_renameat2) {
     return update_and_submit_user(T_RENAME, args->newname);
 }
 
 TRACEPOINT_PROBE(syscalls, sys_enter_chmod) {
-    // args->filename — user pointer
     return update_and_submit_user(T_CHMOD, (const char *)args->filename);
 }
 
 TRACEPOINT_PROBE(syscalls, sys_enter_fchmodat) {
-    // args->filename — user pointer
     return update_and_submit_user(T_CHMOD, (const char *)args->filename);
 }
 
-// fd-based: lookup path in map (kernel memory) then kstr wrapper
 static __always_inline const char *lookup_path_by_fd(u32 tgid, int fd) {
     if (fd < 0) return 0;
     struct fd_key key = { .tgid = tgid, .fd = (u32)fd };
     struct enter_data *data = fd_paths.lookup(&key);
     if (!data) return 0;
-    return data->filename; // kernel pointer into map value
+    return data->filename;
 }
 
 TRACEPOINT_PROBE(syscalls, sys_enter_read) {
@@ -328,6 +303,20 @@ TRACEPOINT_PROBE(syscalls, sys_enter_read) {
 }
 
 TRACEPOINT_PROBE(syscalls, sys_enter_write) {
+    u32 tgid = (u32)(bpf_get_current_pid_tgid() >> 32);
+    const char *p = lookup_path_by_fd(tgid, (int)args->fd);
+    if (!p) return 0;
+    return update_and_submit_kstr(T_WRITE, p);
+}
+
+TRACEPOINT_PROBE(syscalls, sys_enter_pread64) {
+    u32 tgid = (u32)(bpf_get_current_pid_tgid() >> 32);
+    const char *p = lookup_path_by_fd(tgid, (int)args->fd);
+    if (!p) return 0;
+    return update_and_submit_kstr(T_READ, p);
+}
+
+TRACEPOINT_PROBE(syscalls, sys_enter_pwrite64) {
     u32 tgid = (u32)(bpf_get_current_pid_tgid() >> 32);
     const char *p = lookup_path_by_fd(tgid, (int)args->fd);
     if (!p) return 0;
@@ -346,20 +335,16 @@ TRACEPOINT_PROBE(syscalls, sys_enter_getrandom) {
     return update_and_submit_kstr(T_GETRAND, msg);
 }
 
-// TRACEPOINT_PROBE(syscalls, sys_enter_lseek) {
-//     u32 tgid = (u32)(bpf_get_current_pid_tgid() >> 32);
-//     const char *p = lookup_path_by_fd(tgid, (int)args->fd);
-//     if (!p) return 0;
-//     return update_and_submit_kstr(T_LSEEK, p);
-// }
-
 TRACEPOINT_PROBE(syscalls, sys_enter_getdents64) {
     const char msg[] = "sys_getdents64";
     return update_and_submit_kstr(T_SCAN, msg);
 }
 
+TRACEPOINT_PROBE(syscalls, sys_enter_newfstatat) {
+    return update_and_submit_user(T_SCAN, args->filename);
+}
 
-// uprobes: safe stack const -> kstr wrapper
+// uprobes
 int trace_encrypt1(struct pt_regs *ctx) {
     const char msg[] = "EVP_EncryptInit_ex";
     return update_and_submit_kstr(T_ENCRYPT, msg);

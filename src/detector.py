@@ -6,14 +6,16 @@ import time
 import ctypes
 import csv
 import json
+import signal
 import argparse
 import subprocess
 from typing import List, Tuple, Optional
 
 from bcc import BPF
 
-# 12 event types (0..11)
 EVENT_TYPES = 12
+
+
 class EventType:
     OPEN    = 0
     CREATE  = 1
@@ -29,6 +31,24 @@ class EventType:
     SCAN    = 11
 
 
+# kill policy
+# require: pattern matched AND thresholds include at least O--RWN------
+# letters = ["O","C","D","R","W","N","M","H","E","G","L","S"]
+REQ_THRESH_MASK = (
+    (1 << EventType.OPEN)  |
+    (1 << EventType.READ)  |
+    (1 << EventType.WRITE) |
+    (1 << EventType.RENAME)
+)
+
+
+def thresholds_match_required(mask: int) -> bool:
+    v = int(mask)
+    return (v & REQ_THRESH_MASK) == REQ_THRESH_MASK
+
+
+# eBPF structs/config
+
 class Config(ctypes.Structure):
     _fields_ = [
         ('thresholds', ctypes.c_uint16 * EVENT_TYPES),
@@ -41,19 +61,20 @@ def update_config(b: BPF):
     thresholds = ctypes.c_uint16 * EVENT_TYPES
 
     vals = [0] * EVENT_TYPES
-    vals[0]  = 50    # OPEN
-    vals[1]  = 25    # CREATE
-    vals[2]  = 25    # DELETE
-    vals[3]  = 50    # READ
-    vals[4]  = 50    # WRITE
-    vals[5]  = 25    # RENAME
-    vals[6]  = 50    # MMAP
-    vals[7]  = 0     # CHMOD
-    vals[8]  = 50    # ENCRYPT
-    vals[9]  = 0     # GETRAND
-    vals[10] = 200   # LSEEK  (по умолчанию высокий порог, чтобы не давать FP)
-    vals[11] = 50    # SCAN   (getdents64; обычно высокочастотен при обходе дерева)
+    vals[0]  = 40    # OPEN
+    vals[1]  = 20    # CREATE
+    vals[2]  = 5     # DELETE
+    vals[3]  = 40    # READ
+    vals[4]  = 20    # WRITE
+    vals[5]  = 10    # RENAME
+    vals[6]  = 200   # MMAP
+    vals[7]  = 20    # CHMOD
+    vals[8]  = 5     # ENCRYPT
+    vals[9]  = 2     # GETRAND
+    vals[10] = 200   # LSEEK
+    vals[11] = 40    # SCAN
 
+    # reset_period_ns = 10s, min_severity=0
     b['config'][ctypes.c_int(0)] = Config(thresholds(*vals), 10_000_000_000, 0)
 
 
@@ -63,40 +84,24 @@ class Pattern(ctypes.Structure):
         ('bitmask', ctypes.c_uint32),
     ]
 
+
 BITS_PER_EVENT = 4
 EVENT_MASK = (1 << BITS_PER_EVENT) - 1
-
-def encode_pattern(seq):
-    bitmap = 0
-    bitmask = 0
-    for ev in seq:
-        bitmap = (bitmap << BITS_PER_EVENT) | ev
-        bitmask = (bitmask << BITS_PER_EVENT) | EVENT_MASK
-    return Pattern(bitmap, bitmask)
+BITMAP_EVENTS = 8
 
 
 def update_patterns(b: BPF):
     values = [
-        # 1) READ, WRITE, WRITE, RENAME
-        Pattern(0x00003445, 0x0000FFFF),
-
-        # 2) ENCRYPT, ENCRYPT, DELETE
-        Pattern(0x00000882, 0x00000FFF),
-
-        # 3) OPEN, READ, WRITE, OPEN, READ, WRITE
-        Pattern(0x00034034, 0x00FFFFFF),
-
-        # 4) READ, READ, WRITE, RENAME
-        Pattern(0x00003345, 0x0000FFFF),
-
-        # 5) CREATE, CREATE, WRITE, ENCRYPT
-        Pattern(0x00001148, 0x0000FFFF),
-
-        # 6) WRITE, WRITE, WRITE, RENAME
-        Pattern(0x00004445, 0x0000FFFF),
-
-        # 7) OPEN, SCAN, SCAN, CREATE
-        Pattern(0x00000BB1, 0x0000FFFF),
+            Pattern(0x00000345, 0x00000FFF),  #  1) READ, WRITE, RENAME
+            Pattern(0x00000082, 0x000000FF),  #  2) ENCRYPT, DELETE
+            Pattern(0x00034034, 0x00FFFFFF),  #  3) OPEN, READ, WRITE, OPEN, READ, WRITE
+            Pattern(0x00000148, 0x00000FFF),  #  5) CREATE, WRITE, ENCRYPT
+            Pattern(0x00000045, 0x000000FF),  #  6) WRITE, RENAME
+            Pattern(0x000000B1, 0x00000FFF),  #  7) OPEN, SCAN, CREATE
+            Pattern(0x000000B1, 0x000000FF),  #  8) SCAN, CREATE
+            Pattern(0x000000B7, 0x000000FF),  #  9) SCAN, CHMOD
+            Pattern(0x00000B08, 0x00000FFF),  # 10) SCAN, OPEN, ENC
+            Pattern(0x00084345, 0x000FFFFF),  # 11) ENCRYPT, WRITE, READ, WRITE, RENAME
     ]
 
     patterns = b['patterns']
@@ -108,7 +113,7 @@ class Flags(ctypes.Structure):
     _fields_ = [
         ('severity', ctypes.c_uint8),
         ('pattern_id', ctypes.c_uint8),
-        ('thresholds_crossed', ctypes.c_uint16),  # 12 бит (0..11)
+        ('thresholds_crossed', ctypes.c_uint16),
     ]
 
 
@@ -122,14 +127,17 @@ class Event(ctypes.Structure):
         ('pid', ctypes.c_uint32),
         ('type', ctypes.c_uint),
         ('flags', Flags),
+        ('event_bitmap', ctypes.c_uint32),
         ('filename', ctypes.c_char * FILENAME_SIZE),
         ('comm', ctypes.c_char * TASK_COMM_LEN),
     ]
 
 
 _EVENT_TYPE_NAMES = [
-    "Open", "Crea", "Del", "Read", "Write", "Ren", "Mmap", "Chmod", "Enc", "Rand",
-    "Lseek", "Scan"
+    "Open", "Crea", "Del",
+    "Read", "Write", "Ren",
+    "Mmap", "Chmod", "Enc",
+    "Rand", "Lseek", "Scan"
 ]
 
 
@@ -149,8 +157,6 @@ def decode_pattern(p: ctypes.c_uint8) -> str:
 
 
 def decode_thresholds(mask: int) -> str:
-    # 12 бит — покажем буквами, по порядку типов:
-    # O C D R W N M H E G L S
     letters = ["O", "C", "D", "R", "W", "N", "M", "H", "E", "G", "L", "S"]
     out = []
     v = int(mask)
@@ -164,9 +170,38 @@ def unpack_thresholds(mask: int):
     return [1 if (v & (1 << k)) else 0 for k in range(EVENT_TYPES)]
 
 
+# newest on the left
+def decode_bitmap(bitmap: int) -> str:
+    v = int(bitmap)
+    if v == 0xFFFFFFFF:
+        return "-"
+    evs = []
+    for i in range(BITMAP_EVENTS):
+        t = (v >> (i * BITS_PER_EVENT)) & EVENT_MASK
+        if t == 0xF:
+            break
+        if 0 <= t < len(_EVENT_TYPE_NAMES):
+            evs.append(_EVENT_TYPE_NAMES[t])
+        else:
+            evs.append(f"T{t}")
+    return ",".join(evs) if evs else "-"
+
+
 def find_lib(lib: str) -> Optional[str]:
-    for path in ['/usr/lib/', '/opt']:
-        for root, _, files in os.walk(path):
+    search_roots = [
+        '/usr/lib/',
+        '/usr/lib/x86_64-linux-gnu/',
+        '/usr/lib64/',
+        '/lib/',
+        '/lib/x86_64-linux-gnu/',
+        '/lib64/',
+        '/opt/',
+        '/usr/local/lib/',
+    ]
+    for base in search_roots:
+        if not os.path.exists(base):
+            continue
+        for root, _, files in os.walk(base):
             if lib in files:
                 return os.path.join(root, lib)
     return None
@@ -176,7 +211,7 @@ def runas_root() -> bool:
     return os.getuid() == 0
 
 
-# ----------------------------- Decoy integration -----------------------------
+# DECOYS INTEGRATION
 
 def load_decoy_config(config_path: str) -> Tuple[str, str]:
     """
@@ -222,7 +257,7 @@ def scan_decoys_by_xattr(roots: List[str], attr_key: str, attr_value: str) -> Tu
     seen = set()
 
     for root in roots:
-        for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        for dirpath, _, filenames in os.walk(root, topdown=True, followlinks=False):
             try:
                 if dirpath not in seen:
                     try:
@@ -270,7 +305,159 @@ def save_decoy_list(path: str, decoy_files: List[str], decoy_dirs: List[str]) ->
             f.write(f"file:{p}\n")
 
 
-# ----------------------------- Events output -----------------------------
+# ----------------------------- Kill helpers -----------------------------
+
+_killed = set()
+
+
+def get_cmdline_argv(pid: int) -> List[str]:
+    """
+    Return argv vector from /proc/<pid>/cmdline, split by \\0.
+    """
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            raw = f.read()
+        if not raw:
+            return []
+        parts = raw.split(b"\0")
+        out = []
+        for p in parts:
+            if not p:
+                continue
+            out.append(p.decode("utf-8", errors="replace"))
+        return out
+    except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
+        return []
+
+
+def is_python_like(argv0: str) -> bool:
+    a0 = (argv0 or "").lower()
+    return ("python" in a0) or a0.endswith("/python") or a0.endswith("/python3")
+
+
+def cmdline_signature(argv: List[str]) -> Tuple[str, ...]:
+    """
+    Signature used for safe kill-by-comm:
+      - for python-like: (argv0, argv1) i.e. interpreter + script path
+      - otherwise: (argv0,)
+    """
+    if not argv:
+        return tuple()
+    if is_python_like(argv[0]) and len(argv) >= 2:
+        return (argv[0], argv[1])
+    return (argv[0],)
+
+
+def safe_kill(pid: int) -> bool:
+    try:
+        os.kill(pid, signal.SIGKILL)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+    except Exception:
+        return False
+
+
+def kill_process_group(pid: int):
+    try:
+        pgid = os.getpgid(pid)
+    except (ProcessLookupError, PermissionError, OSError):
+        return
+    if pgid <= 0 or pgid in _killed:
+        return
+    _killed.add(pgid)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    except Exception:
+        pass
+
+
+def kill_children_procfs(pid: int):
+    """
+    Recursively kill children using /proc/<pid>/task/<pid>/children.
+    """
+    def read_children(ppid: int) -> List[int]:
+        try:
+            path = f"/proc/{ppid}/task/{ppid}/children"
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                s = f.read().strip()
+            if not s:
+                return []
+            out = []
+            for x in s.split():
+                if x.isdigit():
+                    out.append(int(x))
+            return out
+        except Exception:
+            return []
+
+    stack = [pid]
+    seen = set([pid])
+    while stack:
+        cur = stack.pop()
+        for ch in read_children(cur):
+            if ch in seen or ch in _killed:
+                continue
+            seen.add(ch)
+            stack.append(ch)
+            _killed.add(ch)
+            safe_kill(ch)
+
+
+def kill_by_comm_with_cmdline(comm_name: str, target_sig: Tuple[str, ...], exclude_pid: int):
+    """
+    Kill processes with same comm, but only if cmdline signature matches target_sig.
+    This prevents "kill all python" when the ransomware is run via python.
+    """
+    my_pid = os.getpid()
+    for proc_entry in os.listdir("/proc"):
+        if not proc_entry.isdigit():
+            continue
+        pid = int(proc_entry)
+        if pid in _killed or pid == my_pid or pid == exclude_pid:
+            continue
+
+        try:
+            with open(f"/proc/{pid}/comm", "r", encoding="utf-8", errors="ignore") as f:
+                comm = f.read().strip()
+        except Exception:
+            continue
+
+        if comm != comm_name:
+            continue
+
+        argv = get_cmdline_argv(pid)
+        sig = cmdline_signature(argv)
+        if sig and target_sig and sig == target_sig:
+            _killed.add(pid)
+            safe_kill(pid)
+
+
+def kill_process_tree(pid: int, comm_name: str, kill_by_comm: bool):
+    """
+    Fast containment:
+      1) SIGKILL pid
+      2) kill process group
+      3) (optional) kill by comm BUT only with cmdline signature match
+      4) kill children
+    """
+    if pid in _killed:
+        return
+    _killed.add(pid)
+
+    # capture signature from the triggering PID
+    argv = get_cmdline_argv(pid)
+    sig = cmdline_signature(argv)
+
+    safe_kill(pid) # pid
+    kill_process_group(pid) # pgid
+    if kill_by_comm and comm_name and sig:
+        kill_by_comm_with_cmdline(comm_name, sig, exclude_pid=pid)
+
+    kill_children_procfs(pid)
+
 
 def save_data(writer: csv.writer, event: Event):
     writer.writerow([
@@ -279,54 +466,62 @@ def save_data(writer: csv.writer, event: Event):
         event.type,
         event.flags.severity,
         event.flags.pattern_id,
+        int(event.event_bitmap),
+        decode_bitmap(int(event.event_bitmap)),
         *unpack_thresholds(event.flags.thresholds_crossed),
         event.filename.decode('utf-8', errors='replace')
     ])
 
 
-def make_print_event(writer: csv.writer):
+def make_print_event(writer: csv.writer, kill_by_comm: bool):
     def _print_event(_ctx, data, _size):
         event = ctypes.cast(data, ctypes.POINTER(Event)).contents
-        print("%-6d %-6d %-16s %-5s %-4s %-5s %-12s %-64s" % (
+
+        comm = event.comm.decode('utf-8', errors='replace')
+        patt = decode_pattern(event.flags.pattern_id)
+        thr_s = decode_thresholds(event.flags.thresholds_crossed)
+
+        print("%-6d %-6d %-16s %-5s %-4s %-5s %-24s %-12s %-64s" % (
             int(event.ts / 1e6),
             event.pid,
-            event.comm.decode('utf-8', errors='replace'),
+            comm,
             decode_type(event.type),
             decode_severity(event.flags.severity),
-            decode_pattern(event.flags.pattern_id),
-            decode_thresholds(event.flags.thresholds_crossed),
+            patt,
+            decode_bitmap(int(event.event_bitmap)),
+            thr_s,
             event.filename.decode('utf-8', errors='replace')
         ))
         save_data(writer, event)
+        if int(event.flags.pattern_id) > 0 and thresholds_match_required(int(event.flags.thresholds_crossed)):
+            if event.pid not in _killed:
+                kill_process_tree(event.pid, comm_name=comm, kill_by_comm=kill_by_comm)
+
+                # log after kill
+                print(
+                    f"[ALERT] killed pid={event.pid} comm={comm} pattern={patt} thresholds={thr_s}",
+                    file=sys.stderr
+                )
+
     return _print_event
 
 
-# ----------------------------- Main -----------------------------
-
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="eBPF ransomware detector with optional decoy generation step"
+        description="eBPF ransomware detector with optional decoy generation"
     )
 
-    p.add_argument(
-        "--bpf", default="bpf.c",
-        help="Path to BPF C source (default: bpf.c)"
-    )
+    p.add_argument("--bpf", default="bpf.c", help="Path to BPF C source (default: bpf.c)")
+    p.add_argument("--log", default="log.csv", help="CSV log path (default: log.csv)")
 
     p.add_argument(
-        "--log", default="log.csv",
-        help="CSV log path (default: log.csv)"
+        "--kill-by-comm",
+        action="store_true",
+        help="Also kill processes with the same comm, but only if cmdline signature matches (prevents killing all python)"
     )
 
-    # Decoy integration
-    p.add_argument(
-        "--generate-decoys", action="store_true",
-        help="Run decoy_placer before starting detector"
-    )
-    p.add_argument(
-        "--decoy-placer", default="./decoy_placer",
-        help="Path to decoy_placer binary (default: ./decoy_placer)"
-    )
+    p.add_argument("--generate-decoys", action="store_true", help="Run decoy_placer before starting detector")
+    p.add_argument("--decoy-placer", default="./decoy_placer", help="Path to decoy_placer binary (default: ./decoy_placer)")
     p.add_argument(
         "--decoy-config", default="/etc/decoy_placer/decoy_config.json",
         help="Config JSON for decoy_placer and for xattr scan (default: /etc/decoy_placer/decoy_config.json)"
@@ -348,7 +543,7 @@ def bpf_attach_wrapper(b: BPF, pathname: str, sym: str, fn_name: str):
     try:
         b.attach_uprobe(name=pathname, sym=sym, fn_name=fn_name)
         return 0
-    except:
+    except Exception:
         return 1
 
 
@@ -376,10 +571,8 @@ def main():
     print(f"[*] ATTR_VALUE={attr_value}")
     print(f"[*] Decoys found: dirs={len(decoy_dirs)} files={len(decoy_files)}")
     print(f"[*] Decoy list saved to: {args.decoy_list_out}")
-
-    decoy_files_set = set(decoy_files)
-    decoy_dirs_set = set(decoy_dirs)
-    _ = (decoy_files_set, decoy_dirs_set)
+    print(f"[*] kill policy: pattern_id>0 AND thresholds include O--RWN------")
+    print(f"[*] kill-by-comm: {'ON (cmdline-checked)' if args.kill_by_comm else 'OFF'}")
 
     b = BPF(src_file=args.bpf, cflags=["-Wno-macro-redefined"], debug=0xA)
     update_config(b)
@@ -398,12 +591,13 @@ def main():
     }
 
     for lib in ['libcrypto.so.1.1', 'libcrypto.so.3']:
-        if (pathname := find_lib(lib)):
+        pathname = find_lib(lib)
+        if pathname:
             print(f"[*] FOUND openssl in {pathname}")
-            for key, val in crypto_hooks_openssl.items():
-                res = bpf_attach_wrapper(b, pathname, sym=key, fn_name=val)
+            for sym, fn in crypto_hooks_openssl.items():
+                res = bpf_attach_wrapper(b, pathname, sym=sym, fn_name=fn)
                 if res == 0:
-                    print(f"[>] loaded uprobe for '{key}' as '{val}'")
+                    print(f"[>] loaded uprobe for '{sym}' as '{fn}'")
 
     crypto_hooks_gcry = {
         "gcry_cipher_encrypt":  "trace_gcry_cipher_encrypt",
@@ -411,12 +605,13 @@ def main():
     }
 
     for lib in ['libgcrypt.so.20', 'libgcrypt.so.11', 'libgcrypt.so']:
-        if (pathname := find_lib(lib)):
+        pathname = find_lib(lib)
+        if pathname:
             print(f"[*] FOUND gcry in {pathname}")
-            for key, val in crypto_hooks_gcry.items():
-                res = bpf_attach_wrapper(b, pathname, sym=key, fn_name=val)
+            for sym, fn in crypto_hooks_gcry.items():
+                res = bpf_attach_wrapper(b, pathname, sym=sym, fn_name=fn)
                 if res == 0:
-                    print(f"[>] loaded uprobe for '{key}' as '{val}'")
+                    print(f"[>] loaded uprobe for '{sym}' as '{fn}'")
 
     time.sleep(1)
 
@@ -425,19 +620,18 @@ def main():
 
         writer.writerow([
             "TS", "PID", "TYPE", "FLAG", "PATTERN",
-
+            "BITMAP_U32", "LAST8",
             "OPEN", "CREATE", "DELETE", "READ", "WRITE",
             "RENAME", "MMAP", "CHMOD", "ENCRYPT", "GETRAND",
             "LSEEK", "SCAN",
-
             "FILENAME"
         ])
 
-        b['events'].open_ring_buffer(make_print_event(writer))
+        b['events'].open_ring_buffer(make_print_event(writer, kill_by_comm=args.kill_by_comm))
 
         print("[*] Printing events..., CTRL+C to exit...")
-        print("%-6s %-6s %-16s %-5s %-4s %-5s %-12s %-64s" %
-              ("TS", "PID", "COMM", "TYPE", "FLAG", "PATT", "THRESHOLDS", "FILENAME"))
+        print("%-6s %-6s %-16s %-5s %-4s %-5s %-24s %-12s %-64s" %
+              ("TS", "PID", "COMM", "TYPE", "FLAG", "PATT", "LAST8", "THRESHOLDS", "FILENAME"))
 
         try:
             while True:
