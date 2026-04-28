@@ -3,6 +3,7 @@
 import os
 import sys
 import time
+import math
 import ctypes
 import csv
 import json
@@ -10,6 +11,7 @@ import signal
 import argparse
 import subprocess
 from typing import List, Tuple, Optional
+from collections import defaultdict, deque, OrderedDict
 
 from bcc import BPF
 
@@ -309,6 +311,205 @@ def save_decoy_list(path: str, decoy_files: List[str], decoy_dirs: List[str]) ->
 
 _killed = set()
 
+LOW_SLOW_WINDOW_NS = 30 * 60 * 1_000_000_000  # 30 минут
+LOW_SLOW_MIN_FILES = 8
+LOW_SLOW_MIN_SCORE = 14
+
+LOW_SLOW_WEIGHTS = {
+    EventType.OPEN: 1,
+    EventType.READ: 2,
+    EventType.WRITE: 3,
+    EventType.RENAME: 4,
+    EventType.DELETE: 4,
+    EventType.ENCRYPT: 5,
+    EventType.GETRAND: 3,
+    EventType.SCAN: 1,
+}
+
+_low_slow = defaultdict(deque)
+
+_PROTECTED_ROOTS = []
+
+def normalize_roots(roots: List[str]) -> List[str]:
+    out = []
+    for r in roots:
+        try:
+            out.append(os.path.realpath(r))
+        except OSError:
+            pass
+    return out
+
+
+def is_protected_path(path: str) -> bool:
+    if not path.startswith("/"):
+        return False
+
+    return any(path == root or path.startswith(root + os.sep) for root in _PROTECTED_ROOTS)
+
+ENTROPY_WINDOW = 4096
+ENTROPY_WINDOWS = 16
+ENTROPY_HIGH_THRESHOLD = 7.2
+ENTROPY_DELTA_THRESHOLD = 1.0
+ENTROPY_HIGH_WINDOW_RATIO = 0.35
+
+ENTROPY_CACHE_MAX = 4096
+_entropy_cache = OrderedDict()
+
+ENTROPY_MIN_INTERVAL_NS = 2 * 1_000_000_000
+_entropy_last_check = OrderedDict()
+
+ENTROPY_MIN_FILE_SIZE = 8192
+
+def entropy_last_check_put(path: str, ts: int) -> None:
+    if path in _entropy_last_check:
+        _entropy_last_check.move_to_end(path)
+
+    _entropy_last_check[path] = ts
+
+    while len(_entropy_last_check) > ENTROPY_CACHE_MAX:
+        _entropy_last_check.popitem(last=False)
+
+def entropy_cache_put(path: str, profile) -> None:
+    if path in _entropy_cache:
+        _entropy_cache.move_to_end(path)
+
+    _entropy_cache[path] = profile
+
+    while len(_entropy_cache) > ENTROPY_CACHE_MAX:
+        _entropy_cache.popitem(last=False)
+
+def low_slow_score(event: Event) -> tuple[int, int, bool]:
+    pid = int(event.pid)
+    ts = int(event.ts)
+
+    typ = int(event.type)
+    if typ not in LOW_SLOW_WEIGHTS:
+        return 0, 0, False
+
+    path = event.filename.decode("utf-8", errors="replace")
+    if not path.startswith("/") or not is_protected_path(path):
+        return 0, 0, False
+
+    q = _low_slow[pid]
+    q.append((ts, typ, path))
+
+    cutoff = ts - LOW_SLOW_WINDOW_NS
+    while q and q[0][0] < cutoff:
+        q.popleft()
+
+    score = 0
+    files = set()
+
+    for _, t, p in q:
+        score += LOW_SLOW_WEIGHTS.get(t, 0)
+        if p and p.startswith("/") and not p.startswith(("/proc/", "/sys/", "/run/", "/dev/")):
+            files.add(p)
+
+    triggered = score >= LOW_SLOW_MIN_SCORE and len(files) >= LOW_SLOW_MIN_FILES
+    return score, len(files), triggered
+
+def entropy_of_bytes(data: bytes) -> float:
+    if not data:
+        return 0.0
+
+    counts = [0] * 256
+    for b in data:
+        counts[b] += 1
+
+    n = len(data)
+    ent = 0.0
+
+    for c in counts:
+        if c:
+            p = c / n
+            ent -= p * math.log2(p)
+
+    return ent
+
+
+def file_entropy_profile(path: str):
+    try:
+        size = os.path.getsize(path)
+        if size <= 0:
+            return None
+        
+        if size < ENTROPY_MIN_FILE_SIZE:
+            return None
+
+        windows = min(ENTROPY_WINDOWS, max(1, size // ENTROPY_WINDOW))
+
+        if windows <= 1:
+            offsets = [0]
+        else:
+            max_offset = max(0, size - ENTROPY_WINDOW)
+            step = max(1, max_offset // (windows - 1))
+            offsets = [min(i * step, max_offset) for i in range(windows)]
+
+        values = []
+
+        with open(path, "rb", buffering=0) as f:
+            for off in offsets:
+                f.seek(off)
+                data = f.read(ENTROPY_WINDOW)
+                if data:
+                    values.append(entropy_of_bytes(data))
+
+        if not values:
+            return None
+
+        high_count = sum(v >= ENTROPY_HIGH_THRESHOLD for v in values)
+
+        return {
+            "size": size,
+            "min": min(values),
+            "max": max(values),
+            "avg": sum(values) / len(values),
+            "high_ratio": high_count / len(values),
+        }
+
+    except (OSError, PermissionError, FileNotFoundError):
+        return None
+
+
+def entropy_marker(event: Event):
+    path = event.filename.decode("utf-8", errors="replace")
+
+    if int(event.type) != EventType.WRITE:
+        return None, None, False
+
+    if not path.startswith("/") or not is_protected_path(path):
+        return None, None, False
+
+    ts = int(event.ts)
+    last = _entropy_last_check.get(path)
+
+    if last is not None and ts - last < ENTROPY_MIN_INTERVAL_NS:
+        return _entropy_cache.get(path), None, False
+
+    entropy_last_check_put(path, ts)
+
+    before = _entropy_cache.get(path)
+    after = file_entropy_profile(path)
+
+    if after is not None:
+        entropy_cache_put(path, after)
+
+    if before is None or after is None:
+        return before, after, False
+
+    avg_delta = after["avg"] - before["avg"]
+    high_ratio_delta = after["high_ratio"] - before["high_ratio"]
+
+    hit = (
+        after["high_ratio"] >= ENTROPY_HIGH_WINDOW_RATIO
+        and (
+            avg_delta >= ENTROPY_DELTA_THRESHOLD
+            or high_ratio_delta >= 0.25
+            or after["max"] >= 7.7
+        )
+    )
+
+    return before, after, hit
 
 def get_cmdline_argv(pid: int) -> List[str]:
     """
@@ -459,7 +660,16 @@ def kill_process_tree(pid: int, comm_name: str, kill_by_comm: bool):
     kill_children_procfs(pid)
 
 
-def save_data(writer: csv.writer, event: Event):
+def save_data(
+    writer: csv.writer,
+    event: Event,
+    ent_before=None,
+    ent_after=None,
+    entropy_hit=False,
+    ls_score=0,
+    ls_files=0,
+    low_slow_hit=False,
+):
     writer.writerow([
         event.ts,
         event.pid,
@@ -469,6 +679,15 @@ def save_data(writer: csv.writer, event: Event):
         int(event.event_bitmap),
         decode_bitmap(int(event.event_bitmap)),
         *unpack_thresholds(event.flags.thresholds_crossed),
+
+        "" if ent_before is None else f"{ent_before['avg']:.4f}",
+        "" if ent_after is None else f"{ent_after['avg']:.4f}",
+        "" if ent_after is None else f"{ent_after['max']:.4f}",
+        "" if ent_after is None else f"{ent_after['high_ratio']:.4f}",
+        int(entropy_hit),
+        ls_score,
+        ls_files,
+        int(low_slow_hit),
         event.filename.decode('utf-8', errors='replace')
     ])
 
@@ -492,16 +711,48 @@ def make_print_event(writer: csv.writer, kill_by_comm: bool):
             thr_s,
             event.filename.decode('utf-8', errors='replace')
         ))
-        save_data(writer, event)
-        if int(event.flags.pattern_id) > 0 and thresholds_match_required(int(event.flags.thresholds_crossed)):
-            if event.pid not in _killed:
-                kill_process_tree(event.pid, comm_name=comm, kill_by_comm=kill_by_comm)
+        ent_before, ent_after, entropy_hit = entropy_marker(event)
+        ls_score, ls_files, low_slow_hit = low_slow_score(event)
 
-                # log after kill
-                print(
-                    f"[ALERT] killed pid={event.pid} comm={comm} pattern={patt} thresholds={thr_s}",
-                    file=sys.stderr
-                )
+        save_data(
+            writer,
+            event,
+            ent_before,
+            ent_after,
+            entropy_hit,
+            ls_score,
+            ls_files,
+            low_slow_hit,
+        )
+
+        if entropy_hit:
+            print(
+                f"[ENTROPY] pid={event.pid} comm={comm} "
+                f"avg_before={ent_before['avg']:.3f} "
+                f"avg_after={ent_after['avg']:.3f} "
+                f"max_after={ent_after['max']:.3f} "
+                f"high_ratio={ent_after['high_ratio']:.2f} "
+                f"path={event.filename.decode('utf-8', errors='replace')}",
+                file=sys.stderr
+            )
+
+        pattern_hit = (
+            int(event.flags.pattern_id) > 0
+            and thresholds_match_required(int(event.flags.thresholds_crossed))
+        )
+
+        should_kill = pattern_hit or (low_slow_hit and entropy_hit)
+
+        if should_kill and event.pid not in _killed:
+            kill_process_tree(event.pid, comm_name=comm, kill_by_comm=kill_by_comm)
+
+            print(
+                f"[ALERT] killed pid={event.pid} comm={comm} "
+                f"pattern={patt} thresholds={thr_s} "
+                f"low_slow={int(low_slow_hit)} entropy={int(entropy_hit)} "
+                f"ls_score={ls_score} ls_files={ls_files}",
+                file=sys.stderr
+            )
 
     return _print_event
 
@@ -553,6 +804,9 @@ def main():
         sys.exit(1)
 
     args = parse_args()
+
+    global _PROTECTED_ROOTS
+    _PROTECTED_ROOTS = normalize_roots(args.roots)
 
     if args.generate_decoys:
         call_decoy_placer(args.decoy_placer, args.decoy_config, args.roots)
@@ -624,6 +878,14 @@ def main():
             "OPEN", "CREATE", "DELETE", "READ", "WRITE",
             "RENAME", "MMAP", "CHMOD", "ENCRYPT", "GETRAND",
             "LSEEK", "SCAN",
+            "ENTROPY_BEFORE_AVG",
+            "ENTROPY_AFTER_AVG",
+            "ENTROPY_AFTER_MAX",
+            "ENTROPY_AFTER_HIGH_RATIO",
+            "ENTROPY_HIT",
+            "LOW_SLOW_SCORE",
+            "LOW_SLOW_FILES",
+            "LOW_SLOW_HIT",
             "FILENAME"
         ])
 
