@@ -1,0 +1,28 @@
+
+# event configuration
+EVENT_TYPES = 12
+BITS_PER_EVENT = 4
+EVENT_MASK = (1 << BITS_PER_EVENT) - 1
+BITMAP_EVENTS = 8
+
+FILENAME_SIZE = 256
+TASK_COMM_LEN = 32
+
+EVENT_TYPE_NAMES = [
+    "Open", "Crea", "Del",
+    "Read", "Write", "Ren",
+    "Mmap", "Chmod", "Enc",
+    "Rand", "Lseek", "Scan"
+]
+
+# low-slow
+LOW_SLOW_WINDOW_NS = 30 * 60 * 1_000_000_000  # 30 min
+LOW_SLOW_MIN_FILES = 8
+LOW_SLOW_MIN_SCORE = 14
+
+# entropy
+ENTROPY_WINDOW = 4096
+ENTROPY_WINDOWS = 16
+ENTROPY_HIGH_THRESHOLD = 7.2
+ENTROPY_DELTA_THRESHOLD = 1.0
+ENTROPY_HIGH_WINDOW_RATIO = 0.35

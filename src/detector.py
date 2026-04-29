@@ -15,48 +15,24 @@ from collections import defaultdict, deque, OrderedDict
 
 from bcc import BPF
 
-EVENT_TYPES = 12
-
-
-class EventType:
-    OPEN    = 0
-    CREATE  = 1
-    DELETE  = 2
-    READ    = 3
-    WRITE   = 4
-    RENAME  = 5
-    MMAP    = 6
-    CHMOD   = 7
-    ENCRYPT = 8
-    GETRAND = 9
-    LSEEK   = 10
-    SCAN    = 11
-
-
-# kill policy
-# require: pattern matched AND thresholds include at least O--RWN------
-# letters = ["O","C","D","R","W","N","M","H","E","G","L","S"]
-REQ_THRESH_MASK = (
-    (1 << EventType.OPEN)  |
-    (1 << EventType.READ)  |
-    (1 << EventType.WRITE) |
-    (1 << EventType.RENAME)
+from app.utils import (
+    parse_args
 )
 
+from app.datatype import *
+from app.constants import *
+from app.decoders import *
+
+_SELF_PID = os.getpid()
 
 def thresholds_match_required(mask: int) -> bool:
     v = int(mask)
     return (v & REQ_THRESH_MASK) == REQ_THRESH_MASK
 
 
-# eBPF structs/config
-
-class Config(ctypes.Structure):
-    _fields_ = [
-        ('thresholds', ctypes.c_uint16 * EVENT_TYPES),
-        ('reset_period_ns', ctypes.c_uint64),
-        ('min_severity', ctypes.c_uint8),
-    ]
+def event_seen_match_required(mask: int) -> bool:
+    v = int(mask)
+    return (v & REQ_THRESH_MASK) == REQ_THRESH_MASK
 
 
 def update_config(b: BPF):
@@ -80,18 +56,6 @@ def update_config(b: BPF):
     b['config'][ctypes.c_int(0)] = Config(thresholds(*vals), 10_000_000_000, 0)
 
 
-class Pattern(ctypes.Structure):
-    _fields_ = [
-        ('bitmap', ctypes.c_uint32),
-        ('bitmask', ctypes.c_uint32),
-    ]
-
-
-BITS_PER_EVENT = 4
-EVENT_MASK = (1 << BITS_PER_EVENT) - 1
-BITMAP_EVENTS = 8
-
-
 def update_patterns(b: BPF):
     values = [
             Pattern(0x00000345, 0x00000FFF),  #  1) READ, WRITE, RENAME
@@ -109,84 +73,6 @@ def update_patterns(b: BPF):
     patterns = b['patterns']
     for k, v in enumerate(values):
         patterns[ctypes.c_int(k)] = v
-
-
-class Flags(ctypes.Structure):
-    _fields_ = [
-        ('severity', ctypes.c_uint8),
-        ('pattern_id', ctypes.c_uint8),
-        ('thresholds_crossed', ctypes.c_uint16),
-    ]
-
-
-FILENAME_SIZE = 64
-TASK_COMM_LEN = 16
-
-
-class Event(ctypes.Structure):
-    _fields_ = [
-        ('ts', ctypes.c_uint64),
-        ('pid', ctypes.c_uint32),
-        ('type', ctypes.c_uint),
-        ('flags', Flags),
-        ('event_bitmap', ctypes.c_uint32),
-        ('filename', ctypes.c_char * FILENAME_SIZE),
-        ('comm', ctypes.c_char * TASK_COMM_LEN),
-    ]
-
-
-_EVENT_TYPE_NAMES = [
-    "Open", "Crea", "Del",
-    "Read", "Write", "Ren",
-    "Mmap", "Chmod", "Enc",
-    "Rand", "Lseek", "Scan"
-]
-
-
-def decode_type(t: ctypes.c_uint) -> str:
-    v = int(t)
-    return _EVENT_TYPE_NAMES[v] if 0 <= v < len(_EVENT_TYPE_NAMES) else "UNK"
-
-
-def decode_severity(s: ctypes.c_uint8) -> str:
-    name = {0: "OK", 1: "MIN", 2: "MAJ"}
-    return name.get(int(s), "UNK")
-
-
-def decode_pattern(p: ctypes.c_uint8) -> str:
-    v = int(p)
-    return "P%d" % v if v > 0 else "-"
-
-
-def decode_thresholds(mask: int) -> str:
-    letters = ["O", "C", "D", "R", "W", "N", "M", "H", "E", "G", "L", "S"]
-    out = []
-    v = int(mask)
-    for i in range(EVENT_TYPES):
-        out.append(letters[i] if (v & (1 << i)) else "-")
-    return "".join(out)
-
-
-def unpack_thresholds(mask: int):
-    v = int(mask)
-    return [1 if (v & (1 << k)) else 0 for k in range(EVENT_TYPES)]
-
-
-# newest on the left
-def decode_bitmap(bitmap: int) -> str:
-    v = int(bitmap)
-    if v == 0xFFFFFFFF:
-        return "-"
-    evs = []
-    for i in range(BITMAP_EVENTS):
-        t = (v >> (i * BITS_PER_EVENT)) & EVENT_MASK
-        if t == 0xF:
-            break
-        if 0 <= t < len(_EVENT_TYPE_NAMES):
-            evs.append(_EVENT_TYPE_NAMES[t])
-        else:
-            evs.append(f"T{t}")
-    return ",".join(evs) if evs else "-"
 
 
 def find_lib(lib: str) -> Optional[str]:
@@ -310,22 +196,6 @@ def save_decoy_list(path: str, decoy_files: List[str], decoy_dirs: List[str]) ->
 # ----------------------------- Kill helpers -----------------------------
 
 _killed = set()
-
-LOW_SLOW_WINDOW_NS = 30 * 60 * 1_000_000_000  # 30 минут
-LOW_SLOW_MIN_FILES = 8
-LOW_SLOW_MIN_SCORE = 14
-
-LOW_SLOW_WEIGHTS = {
-    EventType.OPEN: 1,
-    EventType.READ: 2,
-    EventType.WRITE: 3,
-    EventType.RENAME: 4,
-    EventType.DELETE: 4,
-    EventType.ENCRYPT: 5,
-    EventType.GETRAND: 3,
-    EventType.SCAN: 1,
-}
-
 _low_slow = defaultdict(deque)
 
 _PROTECTED_ROOTS = []
@@ -345,12 +215,6 @@ def is_protected_path(path: str) -> bool:
         return False
 
     return any(path == root or path.startswith(root + os.sep) for root in _PROTECTED_ROOTS)
-
-ENTROPY_WINDOW = 4096
-ENTROPY_WINDOWS = 16
-ENTROPY_HIGH_THRESHOLD = 7.2
-ENTROPY_DELTA_THRESHOLD = 1.0
-ENTROPY_HIGH_WINDOW_RATIO = 0.35
 
 ENTROPY_CACHE_MAX = 4096
 _entropy_cache = OrderedDict()
@@ -679,6 +543,7 @@ def save_data(
         int(event.event_bitmap),
         decode_bitmap(int(event.event_bitmap)),
         *unpack_thresholds(event.flags.thresholds_crossed),
+        *unpack_thresholds(event.flags.events_seen),
 
         "" if ent_before is None else f"{ent_before['avg']:.4f}",
         "" if ent_after is None else f"{ent_after['avg']:.4f}",
@@ -695,6 +560,8 @@ def save_data(
 def make_print_event(writer: csv.writer, kill_by_comm: bool):
     def _print_event(_ctx, data, _size):
         event = ctypes.cast(data, ctypes.POINTER(Event)).contents
+        if int(event.pid) == _SELF_PID:
+            return
 
         comm = event.comm.decode('utf-8', errors='replace')
         patt = decode_pattern(event.flags.pattern_id)
@@ -738,10 +605,23 @@ def make_print_event(writer: csv.writer, kill_by_comm: bool):
 
         pattern_hit = (
             int(event.flags.pattern_id) > 0
-            and thresholds_match_required(int(event.flags.thresholds_crossed))
+            and event_seen_match_required(int(event.flags.events_seen))
         )
 
-        should_kill = pattern_hit or (low_slow_hit and entropy_hit)
+        should_kill = (
+            pattern_hit
+            or low_slow_hit
+            or (entropy_hit and int(event.type) in (EventType.WRITE, EventType.RENAME))
+        )
+
+        if low_slow_hit:
+            print(
+                f"[LOW-SLOW] pid={event.pid} comm={comm} "
+                f"score={ls_score} files={ls_files} "
+                f"entropy={int(entropy_hit)} "
+                f"path={event.filename.decode('utf-8', errors='replace')}",
+                file=sys.stderr
+            )
 
         if should_kill and event.pid not in _killed:
             kill_process_tree(event.pid, comm_name=comm, kill_by_comm=kill_by_comm)
@@ -749,6 +629,7 @@ def make_print_event(writer: csv.writer, kill_by_comm: bool):
             print(
                 f"[ALERT] killed pid={event.pid} comm={comm} "
                 f"pattern={patt} thresholds={thr_s} "
+                f"seen={decode_thresholds(event.flags.events_seen)} "
                 f"low_slow={int(low_slow_hit)} entropy={int(entropy_hit)} "
                 f"ls_score={ls_score} ls_files={ls_files}",
                 file=sys.stderr
@@ -756,38 +637,6 @@ def make_print_event(writer: csv.writer, kill_by_comm: bool):
 
     return _print_event
 
-
-def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(
-        description="eBPF ransomware detector with optional decoy generation"
-    )
-
-    p.add_argument("--bpf", default="bpf.c", help="Path to BPF C source (default: bpf.c)")
-    p.add_argument("--log", default="log.csv", help="CSV log path (default: log.csv)")
-
-    p.add_argument(
-        "--kill-by-comm",
-        action="store_true",
-        help="Also kill processes with the same comm, but only if cmdline signature matches (prevents killing all python)"
-    )
-
-    p.add_argument("--generate-decoys", action="store_true", help="Run decoy_placer before starting detector")
-    p.add_argument("--decoy-placer", default="./decoy_placer", help="Path to decoy_placer binary (default: ./decoy_placer)")
-    p.add_argument(
-        "--decoy-config", default="/etc/decoy_placer/decoy_config.json",
-        help="Config JSON for decoy_placer and for xattr scan (default: /etc/decoy_placer/decoy_config.json)"
-    )
-    p.add_argument(
-        "--decoy-list-out", default="decoys.list",
-        help="Where to save detected decoy objects list (default: decoys.list)"
-    )
-
-    p.add_argument(
-        "roots", nargs="+",
-        help="Root directories to protect/scan (passed to decoy_placer as well)"
-    )
-
-    return p.parse_args()
 
 
 def bpf_attach_wrapper(b: BPF, pathname: str, sym: str, fn_name: str):
@@ -800,7 +649,7 @@ def bpf_attach_wrapper(b: BPF, pathname: str, sym: str, fn_name: str):
 
 def main():
     if not runas_root():
-        print("You must run this program as root or with sudo.")
+        print("[ERROR] You must run this program as root or with sudo.")
         sys.exit(1)
 
     args = parse_args()
@@ -825,10 +674,10 @@ def main():
     print(f"[*] ATTR_VALUE={attr_value}")
     print(f"[*] Decoys found: dirs={len(decoy_dirs)} files={len(decoy_files)}")
     print(f"[*] Decoy list saved to: {args.decoy_list_out}")
-    print(f"[*] kill policy: pattern_id>0 AND thresholds include O--RWN------")
+    print(f"[*] kill policy: pattern_id>0 AND per-file observed events include O--RWN------")
     print(f"[*] kill-by-comm: {'ON (cmdline-checked)' if args.kill_by_comm else 'OFF'}")
 
-    b = BPF(src_file=args.bpf, cflags=["-Wno-macro-redefined"], debug=0xA)
+    b = BPF(src_file=args.bpf, cflags=["-Wno-macro-redefined"], debug=0x5)
     update_config(b)
     update_patterns(b)
 
@@ -878,6 +727,9 @@ def main():
             "OPEN", "CREATE", "DELETE", "READ", "WRITE",
             "RENAME", "MMAP", "CHMOD", "ENCRYPT", "GETRAND",
             "LSEEK", "SCAN",
+            "SEEN_OPEN", "SEEN_CREATE", "SEEN_DELETE", "SEEN_READ", "SEEN_WRITE",
+            "SEEN_RENAME", "SEEN_MMAP", "SEEN_CHMOD", "SEEN_ENCRYPT", "SEEN_GETRAND",
+            "SEEN_LSEEK", "SEEN_SCAN",
             "ENTROPY_BEFORE_AVG",
             "ENTROPY_AFTER_AVG",
             "ENTROPY_AFTER_MAX",
@@ -892,13 +744,15 @@ def main():
         b['events'].open_ring_buffer(make_print_event(writer, kill_by_comm=args.kill_by_comm))
 
         print("[*] Printing events..., CTRL+C to exit...")
-        print("%-6s %-6s %-16s %-5s %-4s %-5s %-24s %-12s %-64s" %
-              ("TS", "PID", "COMM", "TYPE", "FLAG", "PATT", "LAST8", "THRESHOLDS", "FILENAME"))
+        print(
+            "%-6s %-6s %-16s %-5s %-4s %-5s %-24s %-12s %-64s" %
+            ("TS", "PID", "COMM", "TYPE", "FLAG", "PATT", "LAST8", "THRESHOLDS", "FILENAME")
+        )
 
         try:
             while True:
                 b.ring_buffer_consume()
-                time.sleep(0.5)
+                time.sleep(0.2)
         except KeyboardInterrupt:
             print("\n[*] Stopped.")
             return

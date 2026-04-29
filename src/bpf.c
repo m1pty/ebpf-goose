@@ -11,8 +11,12 @@
 
 BPF_ARRAY(config, config_t, 1);
 BPF_ARRAY(patterns, event_pattern_t, MAX_PATTERNS);
-BPF_HASH(pidstats, u32 /* tgid */, pidstat_t, 1024);
-BPF_RINGBUF_OUTPUT(events, 1 << 4);
+struct file_stat_key {
+    u32 tgid;
+    u64 path_hash;
+};
+BPF_HASH(filestats, struct file_stat_key, pidstat_t, 32768);
+BPF_RINGBUF_OUTPUT(events, 1 << 8);
 
 struct enter_data {
     char filename[FILENAME_SIZE];
@@ -28,16 +32,30 @@ struct fd_key {
 BPF_HASH(fd_paths, struct fd_key, struct enter_data, 16384);
 
 // helpers
+static __always_inline u64 hash_path_buf(const char buf[FILENAME_SIZE]) {
+    u64 h = 14695981039346656037ULL;
+
+#pragma clang loop unroll(disable)
+    for (u32 i = 0; i < (u32)FILENAME_SIZE; i++) {
+        unsigned char c = buf[i];
+        if (c == 0) break;
+        h ^= (u64)c;
+        h *= 1099511628211ULL;
+    }
+
+    return h ? h : 1;
+}
+
 static __always_inline config_t *get_config() {
     int zero = 0;
     return config.lookup(&zero);
 }
 
-static __always_inline pidstat_t *get_stats(u32 *tgid) {
+static __always_inline pidstat_t *get_stats(struct file_stat_key *key) {
     pidstat_t zero;
     __builtin_memset(&zero, 0, sizeof(zero));
     zero.event_bitmap = BITMAP_INIT;
-    return pidstats.lookup_or_try_init(tgid, &zero);
+    return filestats.lookup_or_try_init(key, &zero);
 }
 
 
@@ -65,6 +83,8 @@ static __always_inline void update_stats(
 
     if (conf && curr->last_reset_ts && (since > conf->reset_period_ns)) {
         __builtin_memset(updated->event_counts, 0, sizeof(counts_t) * EVENT_TYPES);
+        updated->event_bitmap = BITMAP_INIT;
+        updated->events_seen = 0;
         updated->last_reset_ts = now;
     } else if (curr->last_reset_ts == 0) {
         updated->last_reset_ts = now;
@@ -86,6 +106,8 @@ static __always_inline void update_stats(
         default: break;
     }
 
+    updated->events_seen |= (1u << type);
+
     bitmap_t last_type = curr->event_bitmap & ((1u << BITS_PER_EVENT) - 1u);
 
     if (last_type != (bitmap_t)type) {
@@ -96,6 +118,7 @@ static __always_inline void update_stats(
 
 static __always_inline void analyze_stats(config_t *conf, pidstat_t *stats, event_flags_t *flags) {
     __builtin_memset(flags, 0, sizeof(*flags));
+    flags->events_seen = stats->events_seen;
 
 #pragma clang loop unroll(disable)
     for (u32 i = 0; i < (u32)EVENT_TYPES; i++) {
@@ -150,8 +173,13 @@ static __always_inline int update_and_submit_buf(event_type_t type, const char b
         return 0;
     }
 
+    struct file_stat_key stat_key;
+    __builtin_memset(&stat_key, 0, sizeof(stat_key));
+    stat_key.tgid = tgid;
+    stat_key.path_hash = hash_path_buf(buf);
+
     config_t *conf = get_config();
-    pidstat_t *curr = get_stats(&tgid);
+    pidstat_t *curr = get_stats(&stat_key);
     if (!curr) return 0;
 
     pidstat_t updated;
@@ -161,7 +189,7 @@ static __always_inline int update_and_submit_buf(event_type_t type, const char b
     event_flags_t flags;
     analyze_stats(conf, &updated, &flags);
 
-    pidstats.update(&tgid, &updated);
+    filestats.update(&stat_key, &updated);
 
     if (conf && flags.severity >= conf->min_severity) {
         return submit_event(tgid, type, flags, bitmap_snapshot, buf);
@@ -268,15 +296,15 @@ TRACEPOINT_PROBE(syscalls, sys_enter_unlinkat) {
 }
 
 TRACEPOINT_PROBE(syscalls, sys_enter_rename) {
-    return update_and_submit_user(T_RENAME, args->newname);
+    return update_and_submit_user(T_RENAME, args->oldname);
 }
 
 TRACEPOINT_PROBE(syscalls, sys_enter_renameat) {
-    return update_and_submit_user(T_RENAME, args->newname);
+    return update_and_submit_user(T_RENAME, args->oldname);
 }
 
 TRACEPOINT_PROBE(syscalls, sys_enter_renameat2) {
-    return update_and_submit_user(T_RENAME, args->newname);
+    return update_and_submit_user(T_RENAME, args->oldname);
 }
 
 TRACEPOINT_PROBE(syscalls, sys_enter_chmod) {

@@ -37,12 +37,13 @@ typedef u8 severity_t;
 
 typedef struct event_flags {
     severity_t severity;       // event severity
-    u8 pattern_id;             // id of the pattern matched 
-    u16 thresholds_crossed;    // bitmap of event_type
+    u8 pattern_id;             // id of the pattern matched
+    u16 thresholds_crossed;    // bitmap of event_type counters that crossed configured threshold
+    u16 events_seen;           // bitmap of event_type values observed for this pid+file window
 } event_flags_t;
 
-#define TASK_COMM_LEN   16
-#define FILENAME_SIZE   64
+#define TASK_COMM_LEN   64
+#define FILENAME_SIZE   256
 
 typedef u64 time_t;
 typedef u32 bitmap_t;
@@ -75,6 +76,7 @@ typedef struct pidstat {
     time_t last_reset_ts;
     bitmap_t event_bitmap;
     counts_t event_counts[EVENT_TYPES];
+    u16 events_seen;
     counts_t pattern_counts;
 } pidstat_t;
 
