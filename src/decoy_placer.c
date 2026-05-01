@@ -1239,13 +1239,8 @@ static void usage(const char *prog) {
 
 int main(int argc, char **argv) {
 	setlocale(LC_ALL, "");
-	srand((unsigned int)time(NULL)); // слова-приманки (не безопасность)
-
-	/*
-	 * ИСПРАВЛЕНИЕ: гарантируем, что при создании decoy-объектов режим 0777
-	 * не будет "урезан" текущим umask.
-	 */
-	umask(0);
+	srand((unsigned int)time(NULL));
+	umask(0); // reducing umask for guaranteed 0777
 
 	if (argc < 2) {
 		usage(argv[0]);

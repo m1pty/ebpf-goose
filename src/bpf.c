@@ -351,6 +351,20 @@ TRACEPOINT_PROBE(syscalls, sys_enter_pwrite64) {
     return update_and_submit_kstr(T_WRITE, p);
 }
 
+TRACEPOINT_PROBE(syscalls, sys_enter_writev) {
+    u32 tgid = (u32)(bpf_get_current_pid_tgid() >> 32);
+    const char *p = lookup_path_by_fd(tgid, (int)args->fd);
+    if (!p) return 0;
+    return update_and_submit_kstr(T_WRITE, p);
+}
+
+TRACEPOINT_PROBE(syscalls, sys_enter_pwritev) {
+    u32 tgid = (u32)(bpf_get_current_pid_tgid() >> 32);
+    const char *p = lookup_path_by_fd(tgid, (int)args->fd);
+    if (!p) return 0;
+    return update_and_submit_kstr(T_WRITE, p);
+}
+
 TRACEPOINT_PROBE(syscalls, sys_enter_mmap) {
     u32 tgid = (u32)(bpf_get_current_pid_tgid() >> 32);
     const char *p = lookup_path_by_fd(tgid, (int)args->fd);

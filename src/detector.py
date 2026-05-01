@@ -52,22 +52,26 @@ def update_config(b: BPF):
     vals[10] = 200   # LSEEK
     vals[11] = 40    # SCAN
 
-    # reset_period_ns = 10s, min_severity=0
-    b['config'][ctypes.c_int(0)] = Config(thresholds(*vals), 10_000_000_000, 0)
+    b['config'][ctypes.c_int(0)] = Config(
+        thresholds(*vals),
+        10_000_000_000, # 10 sec
+        0 # min severity
+    )
 
 
 def update_patterns(b: BPF):
     values = [
-            Pattern(0x00000345, 0x00000FFF),  #  1) READ, WRITE, RENAME
-            Pattern(0x00000082, 0x000000FF),  #  2) ENCRYPT, DELETE
-            Pattern(0x00034034, 0x00FFFFFF),  #  3) OPEN, READ, WRITE, OPEN, READ, WRITE
-            Pattern(0x00000148, 0x00000FFF),  #  5) CREATE, WRITE, ENCRYPT
-            Pattern(0x00000045, 0x000000FF),  #  6) WRITE, RENAME
-            Pattern(0x000000B1, 0x00000FFF),  #  7) OPEN, SCAN, CREATE
-            Pattern(0x000000B1, 0x000000FF),  #  8) SCAN, CREATE
-            Pattern(0x000000B7, 0x000000FF),  #  9) SCAN, CHMOD
-            Pattern(0x00000B08, 0x00000FFF),  # 10) SCAN, OPEN, ENC
-            Pattern(0x00084345, 0x000FFFFF),  # 11) ENCRYPT, WRITE, READ, WRITE, RENAME
+            Pattern(0x000B0345, 0x000FFFFF),  # SCAN, OPEN, READ, WRITE, RENAME
+            Pattern(0x00084345, 0x000FFFFF),  # ENCRYPT, WRITE, READ, WRITE, RENAME
+            Pattern(0x00000345, 0x00000FFF),  # READ, WRITE, RENAME
+            Pattern(0x00000082, 0x000000FF),  # ENCRYPT, DELETE
+            Pattern(0x00034034, 0x00FFFFFF),  # OPEN, READ, WRITE, OPEN, READ, WRITE
+            Pattern(0x00000148, 0x00000FFF),  # CREATE, WRITE, ENCRYPT
+            Pattern(0x00000045, 0x000000FF),  # WRITE, RENAME
+            Pattern(0x000000B1, 0x00000FFF),  # OPEN, SCAN, CREATE
+            Pattern(0x000000B1, 0x000000FF),  # SCAN, CREATE
+            Pattern(0x000000B7, 0x000000FF),  # SCAN, CHMOD
+            Pattern(0x00000B08, 0x00000FFF),  # SCAN, OPEN, ENC
     ]
 
     patterns = b['patterns']
@@ -118,13 +122,13 @@ def load_decoy_config(config_path: str) -> Tuple[str, str]:
     return key, val
 
 
-def call_decoy_placer(decoy_placer_path: str, config_path: str, roots: List[str]) -> None:
-    """
-    Запускает decoy_placer и автоматически "нажимает Enter",
-    чтобы пройти интерактивный этап (getchar()).
-    """
-    cmd = [decoy_placer_path, "--config", config_path, *roots]
+def call_decoy_placer(
+    decoy_placer_path: str, 
+    config_path: str, 
+    roots: List[str]
+) -> None:
 
+    cmd = [decoy_placer_path, "--config", config_path, *roots]
     print("[*] Running decoy_placer:", " ".join(cmd))
 
     try:
@@ -209,20 +213,17 @@ def normalize_roots(roots: List[str]) -> List[str]:
             pass
     return out
 
-
+# checks if file path  is under-protected by algo
 def is_protected_path(path: str) -> bool:
     if not path.startswith("/"):
         return False
 
     return any(path == root or path.startswith(root + os.sep) for root in _PROTECTED_ROOTS)
 
-ENTROPY_CACHE_MAX = 4096
-_entropy_cache = OrderedDict()
 
-ENTROPY_MIN_INTERVAL_NS = 2 * 1_000_000_000
+_entropy_cache = OrderedDict()
 _entropy_last_check = OrderedDict()
 
-ENTROPY_MIN_FILE_SIZE = 8192
 
 def entropy_last_check_put(path: str, ts: int) -> None:
     if path in _entropy_last_check:
@@ -412,6 +413,10 @@ def cmdline_signature(argv: List[str]) -> Tuple[str, ...]:
         return (argv[0], argv[1])
     return (argv[0],)
 
+
+import os
+import sys
+from app.constants import *
 
 def safe_kill(pid: int) -> bool:
     try:
@@ -677,7 +682,16 @@ def main():
     print(f"[*] kill policy: pattern_id>0 AND per-file observed events include O--RWN------")
     print(f"[*] kill-by-comm: {'ON (cmdline-checked)' if args.kill_by_comm else 'OFF'}")
 
-    b = BPF(src_file=args.bpf, cflags=["-Wno-macro-redefined"], debug=0x5)
+    bpf_dir = os.path.dirname(os.path.abspath(args.bpf))
+    b = BPF(
+        src_file=args.bpf,
+        cflags=[
+            "-Wno-macro-redefined",
+            f"-I{bpf_dir}",
+        ],
+        debug=0,
+    )
+
     update_config(b)
     update_patterns(b)
 
@@ -742,7 +756,7 @@ def main():
         ])
 
         b['events'].open_ring_buffer(make_print_event(writer, kill_by_comm=args.kill_by_comm))
-
+        print("[*] DETECTOR_READY", flush=True)
         print("[*] Printing events..., CTRL+C to exit...")
         print(
             "%-6s %-6s %-16s %-5s %-4s %-5s %-24s %-12s %-64s" %

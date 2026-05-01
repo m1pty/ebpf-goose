@@ -1,0 +1,8 @@
+sim_fast::run-sim-bwrap sim_fast.py /protected
+sim_low_slow::run-sim-bwrap sim_low_slow.py /protected 3
+sim_intermittent::run-sim-bwrap sim_intermittent.py /protected 3
+revil::run-real-bwrap revil.elf --path /protected
+lockbit::run-real-bwrap lockbit.elf -i /protected
+conti::run-real-bwrap conti.elf --path /protected
+conti2::run-real-bwrap conti2.elf --path /protected
+icefire::run-real-bwrap ice.elf -p /protected

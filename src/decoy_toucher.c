@@ -18,7 +18,7 @@
 
 #define MAX_PATH 4096
 
-// Дефолты только как fallback (в норме берём из config)
+// defaults for xattrs
 #define DEFAULT_ATTR_KEY          "trusted.decoy"
 #define DEFAULT_ATTR_VALUE        "honeypot_file"
 #define DEFAULT_TOUCH_ATTR_KEY    "trusted.decoy_touch"
@@ -31,8 +31,7 @@ static char g_touch_attr_value[256]= DEFAULT_TOUCH_ATTR_VALUE;
 
 static int g_verbose = 0;
 
-/* ------------------------ helpers: secure path checks ------------------------ */
-
+// checkers
 static int path_exists(const char *p) {
 	struct stat st;
 	return (lstat(p, &st) == 0);
@@ -195,8 +194,7 @@ static int load_config_secure(const char *config_path) {
 	return 0;
 }
 
-/* ------------------------ xattr match ------------------------ */
-
+// check if xattr matches
 static int xattr_equals(const char *path, const char *key, const char *expected) {
 	char buf[512];
 	ssize_t n = lgetxattr(path, key, buf, (ssize_t)sizeof(buf) - 1);
@@ -212,12 +210,10 @@ static int is_target_for_touch(const char *path)
 	return 1;
 }
 
-/* ------------------------ update atime only ------------------------ */
 
+// updating atime
 static int bump_atime_now(const char *path)
 {
-	// Обновляем atime, mtime не трогаем.
-	// Это минимизирует шум для детектора и исключает влияние на "mtime-паттерны".
 	struct timespec ts[2];
 	ts[0].tv_sec  = time(NULL);
 	ts[0].tv_nsec = 0;
