@@ -1,4 +1,3 @@
-// decoy_toucher.c
 #define _GNU_SOURCE
 #define _POSIX_C_SOURCE 200809L
 
@@ -93,8 +92,7 @@ static int get_parent_dir(const char *path, char out[MAX_PATH]) {
 	return 0;
 }
 
-/* ------------------------ JSON parsing (minimal) ------------------------ */
-
+// JSON parsing
 static int json_extract_string(const char *json, const char *key, char *out, size_t out_sz) {
 	if (!json || !key || !out || out_sz == 0) return -1;
 
@@ -226,8 +224,7 @@ static int bump_atime_now(const char *path)
 	return 0;
 }
 
-/* ------------------------ traversal ------------------------ */
-
+// TRAVERSAL
 static void touch_walk(const char *root) {
 	if (!root || root[0] == '\0') return;
 	if (skip_fs(root)) return;
@@ -246,7 +243,6 @@ static void touch_walk(const char *root) {
 		struct stat st;
 		if (lstat(full, &st) != 0) continue;
 
-		// Если это целевой объект — bump atime
 		if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) {
 			if (is_target_for_touch(full)) {
 				if (bump_atime_now(full) == 0) {
@@ -257,7 +253,6 @@ static void touch_walk(const char *root) {
 			}
 		}
 
-		// Рекурсивно в директории (не следуем по ссылкам — lstat + S_ISDIR)
 		if (S_ISDIR(st.st_mode)) {
 			if (!skip_fs(full)) touch_walk(full);
 		}
@@ -266,8 +261,7 @@ static void touch_walk(const char *root) {
 	closedir(d);
 }
 
-/* ------------------------ CLI ------------------------ */
-
+// CLI INTERFACE
 static void usage(const char *prog) {
 	fprintf(stderr,
 		"usage:\n"
@@ -299,6 +293,7 @@ int main(int argc, char **argv) {
 		break;
 	}
 
+	// default
 	if (!config_path) {
 		config_path = "/etc/decoy_placer/decoy_config.json";
 	}

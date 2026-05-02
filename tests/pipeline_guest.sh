@@ -1,6 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+on_error() {
+  local rc=$?
+  echo >&2
+  echo "========== PIPELINE FATAL ERROR ==========" >&2
+  echo "exit code : ${rc}" >&2
+  echo "line      : ${BASH_LINENO[0]}" >&2
+  echo "command   : ${BASH_COMMAND}" >&2
+  echo "==========================================" >&2
+  exit "${rc}"
+}
+
+trap on_error ERR
+
 COMMANDS_FILE="${1:-/opt/ebpf-goose/tests/infection_commands.txt}"
 
 PROJECT_DIR="/opt/ebpf-goose"
@@ -14,9 +27,43 @@ RUNS_DIR="${TEST_ROOT}/runs"
 MOCK_FS="/usr/local/bin/mock_fs.sh"
 FS_SNAP="${TESTS_DIR}/fs_snap.py"
 FS_DIFF="${TESTS_DIR}/fs_diff.py"
+NGRAM_STATS="${TESTS_DIR}/ngram_stats.py"
 
 BPF_FILE="${SRC_DIR}/bpf.c"
 DETECTOR="${SRC_DIR}/detector.py"
+
+dump_detector_logs() {
+  local test_dir_arg="${1}"
+  local detector_pid_arg="${2:-}"
+
+  echo "========== detector diagnostics ==========" >&2
+  echo "test_dir: ${test_dir_arg}" >&2
+  echo "detector_pid: ${detector_pid_arg}" >&2
+
+  if [[ -n "${detector_pid_arg}" ]]; then
+    echo "---------- detector process ----------" >&2
+    ps -p "${detector_pid_arg}" -o pid,ppid,stat,cmd >&2 2>/dev/null || true
+  fi
+
+  echo "---------- files ----------" >&2
+  ls -lah "${test_dir_arg}" >&2 2>/dev/null || true
+
+  echo "---------- detector.stdout.log ----------" >&2
+  cat "${test_dir_arg}/detector.stdout.log" >&2 2>/dev/null || true
+
+  echo "---------- detector.stderr.log ----------" >&2
+  cat "${test_dir_arg}/detector.stderr.log" >&2 2>/dev/null || true
+
+  echo "---------- detector.csv ----------" >&2
+  ls -lah "${test_dir_arg}/detector.csv" >&2 2>/dev/null || true
+  head -n 20 "${test_dir_arg}/detector.csv" >&2 2>/dev/null || true
+
+  echo "---------- decoys.list ----------" >&2
+  ls -lah "${test_dir_arg}/decoys.list" >&2 2>/dev/null || true
+  head -n 20 "${test_dir_arg}/decoys.list" >&2 2>/dev/null || true
+
+  echo "==========================================" >&2
+}
 
 mkdir -p "${RUNS_DIR}"
 
@@ -60,43 +107,67 @@ while IFS= read -r line; do
   echo "[*] CMD : ${cmd}"
   echo "============================================================"
 
-  echo "[*] recreate pseudo filesystem"
+  echo "[MOCK-FS] recreating pseudo-FS..."
   sudo rm -rf "${PROTECTED_DIR:?}"/*
   sudo -u vagrant "${MOCK_FS}" "${PROTECTED_DIR}" 3 5 1500 1 3 8 20 2 3 123
 
-  echo "[*] snapshot before"
+  echo "[FS-UTILS] snapshoting before..."
   python3 "${FS_SNAP}" \
     --root "${PROTECTED_DIR}" \
     --out "${test_dir}/before.json"
 
-  echo "[*] start detector"
+  echo "[DETECTOR] STARTING DETECTOR..."
   detector_log="${test_dir}/detector.csv"
   detector_stdout="${test_dir}/detector.stdout.log"
+  detector_stderr="${test_dir}/detector.stderr.log"
   decoy_list="${test_dir}/decoys.list"
+
+  : > "${detector_stdout}"
+  : > "${detector_stderr}"
 
   cd "${test_dir}"
 
-  sudo env PYTHONUNBUFFERED=1 python3 -u "${DETECTOR}" \
+  echo "[DEBUG] detector command:"
+  echo "sudo env PYTHONUNBUFFERED=1 python3 -u ${DETECTOR} --bpf ${BPF_FILE} --log ${detector_log} --decoy-list-out ${decoy_list} ${PROTECTED_DIR}"
+
+  setsid sudo env PYTHONUNBUFFERED=1 python3 -u "${DETECTOR}" \
     --bpf "${BPF_FILE}" \
     --log "${detector_log}" \
     --decoy-list-out "${decoy_list}" \
     "${PROTECTED_DIR}" \
-    >"${detector_stdout}" 2>&1 &
+    >"${detector_stdout}" \
+    2>"${detector_stderr}" \
+    </dev/null &
 
   detector_pid="$!"
+  detector_pgid="$(ps -o pgid= -p "${detector_pid}" | tr -d ' ')"
+  self_pgid="$(ps -o pgid= -p "$$" | tr -d ' ')"
 
-  echo "[*] wait detector readiness"
+  if [[ -z "${detector_pgid}" || "${detector_pgid}" == "${self_pgid}" ]]; then
+    echo "[-] unsafe detector process group: detector_pgid=${detector_pgid}, self_pgid=${self_pgid}" >&2
+    sudo kill -TERM "${detector_pid}" 2>/dev/null || true
+    exit 1
+  fi
+
+  echo "[TESTING] waiting 4 detector readiness..."
 
   detector_ready=0
   for _ in $(seq 1 180); do
-    if grep -q "\[\*\] DETECTOR_READY" "${detector_stdout}" 2>/dev/null; then
+    if grep -q "\[DETECTOR\] DETECTOR_READY" "${detector_stdout}" 2>/dev/null; then
       detector_ready=1
       break
     fi
 
     if ! kill -0 "${detector_pid}" 2>/dev/null; then
-      echo "[-] detector exited before readiness"
-      cat "${detector_stdout}" || true
+      set +e
+      wait "${detector_pid}"
+      detector_rc=$?
+      set -e
+
+      echo "[-] detector exited before readiness" >&2
+      echo "[DEBUG] detector exit code: ${detector_rc}" >&2
+
+      dump_detector_logs "${test_dir}" "${detector_pid}"
       exit 1
     fi
 
@@ -104,25 +175,40 @@ while IFS= read -r line; do
   done
 
   if [[ "${detector_ready}" -ne 1 ]]; then
-    echo "[-] detector did not become ready"
-    cat "${detector_stdout}" || true
+    echo "[-] detector did not become ready" >&2
+    dump_detector_logs "${test_dir}" "${detector_pid}"
+
     sudo kill -TERM "${detector_pid}" 2>/dev/null || true
+    sleep 1
+    sudo kill -KILL "${detector_pid}" 2>/dev/null || true
+    wait "${detector_pid}" 2>/dev/null || true
+
     exit 1
   fi
 
-  echo "[*] detector ready"
+  sleep 2
 
-  echo "[*] run infection command"
+  echo "[TESTING] detector ready"
+  echo "[TESTING] run infection command"
+
   started_ns="$(date +%s%N)"
+
   set +e
+  trap - ERR
+
   timeout --preserve-status 180s bash -lc "${cmd}" \
     >"${test_dir}/infection.stdout.log" \
-    2>"${test_dir}/infection.stderr.log"
+    2>"${test_dir}/infection.stderr.log" \
+    </dev/null
+
   rc="$?"
+
+  trap on_error ERR
   set -e
+
   ended_ns="$(date +%s%N)"
 
-    echo "[*] infection finished: rc=${rc}"
+    echo "[TESTING] infection finished: rc=${rc}"
 
   termination_reason="normal_or_application_exit"
   signal_number=""
@@ -172,9 +258,8 @@ while IFS= read -r line; do
     echo "[!] infection termination reason: application exited with non-zero rc=${rc}"
   fi
 
-  echo "[*] stop detector"
+  echo "[TESTING] stop detector"
 
-  echo "[*] stop detector"
   if kill -0 "${detector_pid}" 2>/dev/null; then
     sudo kill -INT "${detector_pid}" 2>/dev/null || true
     sleep 2
@@ -185,13 +270,17 @@ while IFS= read -r line; do
     sleep 1
   fi
 
+  if kill -0 "${detector_pid}" 2>/dev/null; then
+    sudo kill -KILL "${detector_pid}" 2>/dev/null || true
+  fi
+
   wait "${detector_pid}" 2>/dev/null || true
 
-    echo "[*] analyze detector kill reason"
+    echo "[TESTING] analyze detector kill reason..."
 
   kill_reason_log="${test_dir}/kill_reason.log"
 
-  python3 - "${detector_log}" "${detector_stdout}" "${rc}" > "${kill_reason_log}" <<'PY' || true
+  python3 - "${detector_log}" "${detector_stdout}" "${detector_stderr}" "${rc}" > "${kill_reason_log}" <<'PY' || true
 import csv
 import os
 import re
@@ -199,7 +288,8 @@ import sys
 
 csv_path = sys.argv[1]
 stdout_path = sys.argv[2]
-rc = int(sys.argv[3])
+stderr_path = sys.argv[3]
+rc = int(sys.argv[4])
 
 PATTERN_NAMES = {
     1: "ICEFIRE: Scan -> Open -> Read -> Write -> Rename",
@@ -288,32 +378,24 @@ def summarize_mask(mask_text):
 
     return ", ".join(name for bit, name in ordered if v & (1 << bit))
 
-def load_relevant_stdout(stdout_path):
-    """
-    Берём только строки, похожие на явное решение детектора.
-    Не берём обычные строки событий процесса `kill`.
-    """
-    if not os.path.exists(stdout_path):
-        return []
-
+def load_relevant_detector_lines(*paths):
     decision_re = re.compile(
-        r"\b(ALERT|BLOCK|BLOCKED|KILLING|KILLED|SIGKILL|PATTERN_HIT|DECISION)\b",
-        re.IGNORECASE,
-    )
-
-    event_line_noise_re = re.compile(
-        r"\s+kill\s+(Open|Read|Write|Mmap|Rand|Scan|Lseek|Ren|Crea|Del|Chmod)\s+",
+        r"^\s*\[(ALERT|BLOCK|BLOCKED|KILLING|KILLED|PATTERN_HIT|DECISION|LOW-SLOW)\]\s+",
         re.IGNORECASE,
     )
 
     out = []
-    with open(stdout_path, "r", encoding="utf-8", errors="replace") as f:
-        for line in f:
-            line = line.rstrip("\n")
-            if event_line_noise_re.search(line):
-                continue
-            if decision_re.search(line):
-                out.append(line)
+
+    for path in paths:
+        if not path or not os.path.exists(path):
+            continue
+
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.rstrip("\n")
+                if decision_re.search(line):
+                    out.append(line)
+
     return out
 
 print(f"exit_code={rc}")
@@ -368,10 +450,37 @@ for idx, row in enumerate(rows, start=2):
     if pattern_id > 0 or action_is_decision:
         interesting.append((idx, row, pattern_id, action))
 
-stdout_decisions = load_relevant_stdout(stdout_path)
+stdout_decisions = load_relevant_detector_lines(stdout_path, stderr_path)
+
+stdout_kill_re = re.compile(
+    r"\[(ALERT|BLOCK|BLOCKED|KILLING|KILLED|DECISION)\].*"
+    r"(\bkilled\s+pid=\d+|\baction=kill\b|\bkill\b|\bSIGKILL\b)",
+    re.IGNORECASE,
+)
+
+stdout_pattern_re = re.compile(
+    r"^\s*\[(ALERT|PATTERN_HIT|DECISION)\].*"
+    r"(\bpattern=P?\d+\b|\bpattern_id=\d+\b)",
+    re.IGNORECASE,
+)
+
+stdout_has_kill = any(stdout_kill_re.search(line) for line in stdout_decisions)
+stdout_has_pattern = any(stdout_pattern_re.search(line) for line in stdout_decisions)
 
 if not interesting:
-    if rc >= 128:
+    if stdout_has_kill:
+        print("detector_decision=proven")
+        if rc >= 128:
+            print("note=process ended by signal and detector logs contain explicit kill decision")
+        else:
+            print("note=detector logs contain explicit kill decision, but wrapper exit code did not reflect signal termination")
+    elif stdout_has_pattern:
+        print("detector_decision=pattern_seen")
+        if rc >= 128:
+            print("note=process ended by signal and detector logs contain explicit pattern decision")
+        else:
+            print("note=detector logs contain explicit pattern decision, but wrapper exit code did not reflect signal termination")
+    elif rc >= 128:
         print("detector_decision=not_proven")
         print("note=process ended by signal, but no non-zero pattern_id or explicit detector action was found")
     else:
@@ -380,7 +489,7 @@ if not interesting:
 
     if stdout_decisions:
         print()
-        print("[detector-stdout decisions]")
+        print("[detector decisions]")
         for line in stdout_decisions[-40:]:
             print("  " + line)
 
@@ -396,7 +505,9 @@ bitmap = row.get(bitmap_col, "") if bitmap_col else ""
 seen = row.get(seen_col, "") if seen_col else ""
 thresholds = row.get(thresholds_col, "") if thresholds_col else ""
 
-if rc >= 128:
+if stdout_has_kill:
+    print("detector_decision=proven")
+elif rc >= 128:
     print("detector_decision=probable")
 else:
     print("detector_decision=pattern_seen_but_process_not_killed")
@@ -470,6 +581,31 @@ PY
     --out-json "${test_dir}/diff.json" \
     --out-csv "${test_dir}/diff.csv"
 
+  echo "[*] ngram analysis"
+  ngram_log="${test_dir}/ngrams.txt"
+
+  if [[ -f "${NGRAM_STATS}" ]]; then
+    {
+      echo "name=${name}"
+      echo "detector_log=${detector_log}"
+      echo
+
+      echo "== all compressed ngrams under /protected =="
+      python3 "${NGRAM_STATS}" \
+        "${detector_log}" \
+        --root /protected \
+        --min-n 3 \
+        --max-n 8 \
+        --top 40
+
+    } > "${ngram_log}" 2>&1 || true
+
+    echo "[*] ngrams saved: ${ngram_log}"
+    sed -n '1,80p' "${ngram_log}" || true
+  else
+    echo "[!] ngram_stats.py not found: ${NGRAM_STATS}"
+  fi
+
   signal_number_json="null"
   signal_name_json="null"
 
@@ -489,18 +625,20 @@ PY
   "started_ns": ${started_ns},
   "ended_ns": ${ended_ns},
   "duration_ns": $((ended_ns - started_ns)),
-  "detector_log": "${detector_log}",
+  "detector_log": "${detector_log}",  
   "detector_stdout": "${detector_stdout}",
+  "detector_stderr": "${detector_stderr}",
   "kill_reason_log": "${kill_reason_log}",
+  "ngram_log": "${ngram_log}",
   "diff_json": "${test_dir}/diff.json",
   "diff_csv": "${test_dir}/diff.csv"
 }
 EOF
 
-  echo "[*] saved: ${test_dir}"
+  echo "[TESTING] saved: ${test_dir}"
 
 done < "${COMMANDS_FILE}"
 
 echo
-echo "[*] all done"
-echo "[*] results: ${session_dir}"
+echo "[TESTING] ALL TEST DONE"
+echo "[TESTING] results has been put in: ${session_dir}"

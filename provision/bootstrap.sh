@@ -9,47 +9,44 @@ SIM_DIR="${TEST_ROOT}/simulators"
 
 export DEBIAN_FRONTEND=noninteractive
 
-apt-get update
-apt-get install -y \
-  build-essential \
-  clang \
-  llvm \
-  make \
-  gcc \
-  git \
-  python3 \
-  python3-pip \
-  python3-venv \
-  python3-bpfcc \
-  bpfcc-tools \
-  libbpfcc \
-  linux-headers-generic \
-  linux-tools-generic \
-  linux-tools-common \
-  strace \
-  lsof \
-  auditd \
-  attr \
-  acl \
-  jq \
-  iproute2 \
-  iptables \
-  nftables \
-  tcpdump \
-  ca-certificates \
-  bubblewrap \
-  zip \
-  tree \
-  sysstat \
-  unzip \
-  p7zip-full
+# apt-get update
+# apt-get install -y \
+#   build-essential \
+#   clang \
+#   llvm \
+#   make \
+#   gcc \
+#   git \
+#   python3 \
+#   python3-pip \
+#   python3-venv \
+#   python3-bpfcc \
+#   bpfcc-tools \
+#   libbpfcc \
+#   linux-headers-generic \
+#   linux-tools-generic \
+#   linux-tools-common \
+#   strace \
+#   lsof \
+#   auditd \
+#   attr \
+#   acl \
+#   jq \
+#   iproute2 \
+#   iptables \
+#   nftables \
+#   tcpdump \
+#   ca-certificates \
+#   bubblewrap \
+#   zip \
+#   tree \
+#   sysstat \
+#   unzip \
+#   p7zip-full
 
 
 mkdir -p /tmp/ransom-real-run
 chmod 777 /tmp/ransom-real-run
-wget https://bazaar.abuse.ch/download/5677dfad26045e271272bc98be2fd24e2f6d13737850ab1d9857fd58de05e9f9/ -O /tmp/ransom-real-run/gunra.elf
-
-chmod a+x /tmp/ransom-real-run/*.elf
 
 install -d -o vagrant -g vagrant "${PROTECTED_DIR}" "${OUT_DIR}" "${SIM_DIR}"
 install -m 0755 "${PROVISION_DIR}/bin/mock_fs.sh" /usr/local/bin/mock_fs.sh

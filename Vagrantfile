@@ -5,7 +5,7 @@
 # Provisioning logic and guest-side helper files live in ./provision.
 
 Vagrant.configure("2") do |config|
-  config.vm.box = "ubuntu/jammy64"
+  config.vm.box = "ebpf-goose/jammy64"
   config.vm.hostname = "ebpf-goose-isolated"
 
   config.vm.synced_folder ".", "/opt/ebpf-goose",

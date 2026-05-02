@@ -310,8 +310,7 @@ static int has_prefix(const char *leaf, const char *pfx) {
 	return (strncmp(leaf, pfx, lp) == 0);
 }
 
-/* ------------------------ Tree helpers ------------------------ */
-
+// tree helpers
 static node_t *node_create(const char *path, node_t *parent, int depth) {
 	node_t *n = (node_t *)calloc(1, sizeof(node_t));
 	if (!n) return NULL;
@@ -392,8 +391,7 @@ static int node_add_decoy(node_t *n, const char *leaf_name, const char *type) {
 	return 0;
 }
 
-/* ------------------------ Build tree + marking ------------------------ */
-
+// building tree & marking
 static void build_tree(node_t *root) {
 	if (!root) return;
 	if (skip_fs(root->path)) return;
@@ -474,8 +472,6 @@ static void find_min_max_name(node_t *n, node_t **min_dir, node_t **max_dir) {
 	}
 }
 
-/* ------------------------ Proposed list generation ------------------------ */
-
 static void free_collected(char **items, size_t count) {
 	if (!items) return;
 	for (size_t i = 0; i < count; i++) free(items[i]);
@@ -486,10 +482,7 @@ static int str_cmp(const void *a, const void *b) {
 	return strcoll(*(const char **)a, *(const char **)b);
 }
 
-/*
- * ИСПРАВЛЕНИЕ: most_common_ext теперь считается по ПОЛНОМУ расширению (а не по первому символу).
- * Это необходимо для требования таблицы: "Наиболее частое расширение ... в рамках вхождений файлов текущей директории".
- */
+// counting freqs of different exts
 typedef struct {
 	char ext[32];
 	size_t cnt;
@@ -630,8 +623,13 @@ static void collect_proposed_decoys(node_t *n, FILE *prop_f) {
 		time_t max_mtime = 0;
 		char *most_common_ext = NULL;
 
-		collect_files_dirs(n->path, &files, &file_count, &dirs, &dir_count,
-		                   &max_size, &min_size, &max_mtime, &most_common_ext);
+		collect_files_dirs(
+			n->path, &files, 
+			&file_count, &dirs, 
+			&dir_count, &max_size, 
+			&min_size, &max_mtime, 
+			&most_common_ext
+		);
 
 		if (min_size < 0) min_size = 0;
 		if (max_size < 0) max_size = 0;
@@ -644,12 +642,6 @@ static void collect_proposed_decoys(node_t *n, FILE *prop_f) {
 
 		char full[MAX_PATH];
 
-		/*
-		 * По таблице:
-		 *  - директория z_* должна иметь "наиболее поздний mtime" => type=directory_latest
-		 *  - директория a_* mtime не контролируем => type=directory
-		 *  - внутри каждой директории-приманки создаём 1 file_in_dir с ext из common_enc_exts
-		 */
 		{
 			char dir_name[128] = "z_";
 			strcat(dir_name, attractive_words[rand() % aw_count]);
@@ -669,13 +661,6 @@ static void collect_proposed_decoys(node_t *n, FILE *prop_f) {
 			}
 		}
 
-		/*
-		 * Файлы-приманки по таблице:
-		 *  z_*: ext common_enc, size max+2, mtime max_mtime+1
-		 *  y_*: ext most_common, size min-1, mtime epoch(0)
-		 *  b_*: ext most_common, size max+1, mtime не контролируется
-		 *  a_*: ext common_enc, size min-1, mtime не контролируется
-		 */
 		{
 			char base[128] = "z_";
 			strcat(base, attractive_words[rand() % aw_count]);
@@ -711,23 +696,6 @@ static void collect_proposed_decoys(node_t *n, FILE *prop_f) {
 	}
 }
 
-/* ------------------------ Create from proposed (таблица) ------------------------ */
-
-/*
- * ИСПРАВЛЕНИЕ (владение/права):
- *  - для каждого создаваемого пути вычисляем владельца/группу родительского каталога
- *  - каталоги: mkdir(0777) + chown/chmod(0777)
- *  - файлы: create_sparse_with_rules(..., uid, gid) выставляет fchown/fchmod(0777)
- *  - main(): umask(0) — чтобы не “урезались” права на этапе создания
- *
- * ДОБАВЛЕНО:
- *  - need_touch: ставим TOUCH_ATTR_* тем объектам, которым нужно периодически обновлять метки времени.
- *
- * ИСПРАВЛЕНИЕ БАГА:
- *  - раньше ставили need_touch = set_mtime, из-за чего и z_* (mtime=max+1), и y_* (mtime=epoch=0) получали TOUCH_ATTR_*.
- *  - теперь: need_touch = (set_mtime == 1 && mtime_sec != 0).
- *    То есть epoch(0) больше не подписывается на обновление.
- */
 static int create_from_proposed(const char *prop_file, FILE *backup) {
 	FILE *f = fopen(prop_file, "r");
 	if (!f) return -1;
@@ -749,7 +717,6 @@ static int create_from_proposed(const char *prop_file, FILE *backup) {
 		char leaf[256];
 		if (split_parent_and_name(full_path, parent_dir, leaf) != 0) continue;
 
-		// Владелец/группа защищаемой директории (по родительскому каталогу целевого пути)
 		struct stat pst;
 		if (stat(parent_dir, &pst) != 0) {
 			continue;
@@ -757,7 +724,6 @@ static int create_from_proposed(const char *prop_file, FILE *backup) {
 		uid_t target_uid = pst.st_uid;
 		gid_t target_gid = pst.st_gid;
 
-		// Статистика по родительскому каталогу (для max/min/max_mtime/most_common_ext)
 		char **files = NULL; size_t file_count = 0;
 		char **dirs  = NULL; size_t dir_count = 0;
 		long long max_size = 0;
@@ -765,8 +731,13 @@ static int create_from_proposed(const char *prop_file, FILE *backup) {
 		time_t max_mtime = 0;
 		char *most_common_ext = NULL;
 
-		collect_files_dirs(parent_dir, &files, &file_count, &dirs, &dir_count,
-		                   &max_size, &min_size, &max_mtime, &most_common_ext);
+		collect_files_dirs(
+			parent_dir, &files, 
+			&file_count, &dirs, 
+			&dir_count, &max_size, 
+			&min_size, &max_mtime, 
+			&most_common_ext
+		);
 
 		if (min_size < 0) min_size = 0;
 		if (max_size < 0) max_size = 0;
@@ -786,7 +757,6 @@ static int create_from_proposed(const char *prop_file, FILE *backup) {
 			goto cleanup;
 		}
 
-		// directory: mtime не контролируем
 		if (strcmp(type, "directory") == 0) {
 			int need_touch = 0;
 			if (mkdir(full_path, 0777) == 0) {
@@ -799,7 +769,6 @@ static int create_from_proposed(const char *prop_file, FILE *backup) {
 			goto cleanup;
 		}
 
-		// file_in_dir: произвольный размер/содержимое, ext уже задан в proposed
 		if (strcmp(type, "file_in_dir") == 0) {
 			unsigned char rb[4];
 			long long sz = 1024 * 1024;
@@ -814,33 +783,25 @@ static int create_from_proposed(const char *prop_file, FILE *backup) {
 			goto cleanup;
 		}
 
-		// file: по префиксу z_/y_/b_/a_ применяем правила таблицы
 		if (strcmp(type, "file") == 0) {
 			long long sz = 1024 * 1024;
 			int set_mtime = 0;
 			time_t mtime_sec = 0;
 
 			if (has_prefix(leaf, "z_")) {
-				// F(z): size > любого файла каталога (и развести с b_): max+2
 				sz = max_size + 2;
 				set_mtime = 1;
 				mtime_sec = max_mtime + 1;
 			} else if (has_prefix(leaf, "y_")) {
-				// F(y): min-1 и epoch
 				sz = (min_size > 0) ? (min_size - 1) : 0;
 				set_mtime = 1;
 				mtime_sec = 0; // 01.01.1970
 			} else if (has_prefix(leaf, "b_")) {
-				// F(b): max+1, mtime не контролируем
 				sz = max_size + 1;
 			} else if (has_prefix(leaf, "a_")) {
-				// F(a): min-1, mtime не контролируем
 				sz = (min_size > 0) ? (min_size - 1) : 0;
 			}
 
-			// КРИТИЧЕСКОЕ ИСПРАВЛЕНИЕ:
-			// - подписываем на touch только те file, у которых mtime контролируется и при этом НЕ epoch(0).
-			// - это гарантирует, что y_* (epoch) не будет иметь TOUCH_ATTR_*, а z_* (max+1) будет.
 			int need_touch = (set_mtime == 1 && mtime_sec != 0) ? 1 : 0;
 
 			if (create_sparse_with_rules(full_path, sz, set_mtime, mtime_sec, 1, target_uid, target_gid, need_touch) == 0) {
@@ -869,8 +830,7 @@ cleanup:
 	return 0;
 }
 
-/* ------------------------ DOT export ------------------------ */
-
+// DOT EXPORT
 static void export_dot(node_t *n, FILE *f) {
 	if (!n) return;
 
@@ -967,11 +927,11 @@ static int json_extract_string(const char *json, const char *key, char *out, siz
 }
 
 /*
- * Загружает конфиг.
- * Возвращает:
- *  0  - OK, конфиг полный (ATTR_* + TOUCH_ATTR_*)
- *  1  - OK, ATTR_* загружены, но TOUCH_ATTR_* отсутствуют/битые -> сгенерированы новые TOUCH_ATTR_* (нужно переписать конфиг)
- * -1  - Ошибка: ATTR_* отсутствуют/битые
+ * Loading config.
+ * Returns:
+ *  0  - OK (ATTR_* + TOUCH_ATTR_*)
+ *  1  - OK, ATTR_* loaded; TOUCH_ATTR_* broken -> gened TOUCH_ATTR_*
+ * -1  - ERROR, no ATTR_* either broken
  */
 static int load_config_json_ex(const char *config_path) {
 	FILE *f = fopen(config_path, "rb");
@@ -1022,7 +982,6 @@ static int load_config_json_ex(const char *config_path) {
 	strncpy(g_attr_value, val, sizeof(g_attr_value) - 1);
 	g_attr_value[sizeof(g_attr_value) - 1] = '\0';
 
-	// TOUCH_ATTR_* может отсутствовать в старом конфиге -> тогда генерим новый (случайный) и сигналим, что конфиг надо обновить
 	char tkey[128] = {0};
 	char tval[64]  = {0};
 	int ok3 = json_extract_string(buf, "TOUCH_ATTR_KEY", tkey, sizeof(tkey));
@@ -1042,7 +1001,6 @@ static int load_config_json_ex(const char *config_path) {
 		return 0;
 	}
 
-	// Нет touch-пары или она неполная -> генерим случайную touch-пару
 	if (generate_random_touch_attr_pair() != 0) {
 		strncpy(g_touch_attr_key, DEFAULT_TOUCH_ATTR_KEY, sizeof(g_touch_attr_key) - 1);
 		g_touch_attr_key[sizeof(g_touch_attr_key) - 1] = '\0';
@@ -1105,7 +1063,6 @@ static int load_or_create_config(const char *config_path) {
 	}
 
 	if (!path_exists(config_path)) {
-		// Создаём новый конфиг: обе пары (ATTR и TOUCH) генерируются случайно.
 		if (generate_random_attr_pair() != 0) {
 			strncpy(g_attr_key, DEFAULT_ATTR_KEY, sizeof(g_attr_key) - 1);
 			g_attr_key[sizeof(g_attr_key) - 1] = '\0';
@@ -1139,7 +1096,6 @@ static int load_or_create_config(const char *config_path) {
 	}
 
 	if (rc == 1) {
-		// ATTR_* загружены, TOUCH_ATTR_* перегенерированы -> обновим конфиг, чтобы toucher имел ключи.
 		if (write_config_json_atomic(config_path) != 0) {
 			fprintf(stderr, "Failed to update config with generated TOUCH_ATTR_*: %s (%s)\n", config_path, strerror(errno));
 			return -1;
@@ -1148,7 +1104,7 @@ static int load_or_create_config(const char *config_path) {
 		return 0;
 	}
 
-	// rc == -1: не смогли извлечь ATTR_* -> генерим обе пары и переписываем конфиг
+	// rc == -1: coudnt extract ATTR_* -> gens new pair
 	fprintf(stderr, "Warning: cannot extract ATTR_* from config, generating new randomized pairs and updating config.\n");
 
 	if (generate_random_attr_pair() != 0) {
@@ -1173,8 +1129,7 @@ static int load_or_create_config(const char *config_path) {
 	return 0;
 }
 
-/* ------------------------ Scan existing decoys by xattr ------------------------ */
-
+// SCAN EXISTING DECOYS
 static int has_decoy_xattr(const char *path) {
 	char buf[512];
 	ssize_t n = lgetxattr(path, g_attr_key, buf, (ssize_t)sizeof(buf) - 1);
@@ -1224,8 +1179,7 @@ static void scan_existing_decoys_in_tree(node_t *super_root, const char *root_pa
 	closedir(d);
 }
 
-/* ------------------------ CLI parsing ------------------------ */
-
+// CLI INTERFACE
 static void usage(const char *prog) {
 	fprintf(
 		stderr,

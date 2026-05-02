@@ -62,10 +62,13 @@ def update_config(b: BPF):
 def update_patterns(b: BPF):
     values = [
             Pattern(0x000B0345, 0x000FFFFF),  # SCAN, OPEN, READ, WRITE, RENAME
+            Pattern(0x000B0314, 0x000FFFFF),  # SCAN, OPEN, READ, CREATE, WRITE
+            Pattern(0x00B04345, 0x00FFFFFF),  # SCAN, OPEN, WRITE, READ, WRITE, RENAME
             Pattern(0x00084345, 0x000FFFFF),  # ENCRYPT, WRITE, READ, WRITE, RENAME
             Pattern(0x00000345, 0x00000FFF),  # READ, WRITE, RENAME
             Pattern(0x00000082, 0x000000FF),  # ENCRYPT, DELETE
             Pattern(0x00034034, 0x00FFFFFF),  # OPEN, READ, WRITE, OPEN, READ, WRITE
+            Pattern(0x00003434, 0x000FFFFF),  # OPEN, READ, WRITE, READ, WRITE
             Pattern(0x00000148, 0x00000FFF),  # CREATE, WRITE, ENCRYPT
             Pattern(0x00000045, 0x000000FF),  # WRITE, RENAME
             Pattern(0x000000B1, 0x00000FFF),  # OPEN, SCAN, CREATE
@@ -243,35 +246,88 @@ def entropy_cache_put(path: str, profile) -> None:
     while len(_entropy_cache) > ENTROPY_CACHE_MAX:
         _entropy_cache.popitem(last=False)
 
+LOW_SLOW_MODIFY_TYPES = {
+    EventType.CREATE,
+    EventType.WRITE,
+    EventType.RENAME,
+    EventType.DELETE,
+    EventType.ENCRYPT,
+}
+
+LOW_SLOW_CONTEXT_TYPES = {
+    EventType.SCAN,
+    EventType.OPEN,
+    EventType.READ,
+}
+
+
 def low_slow_score(event: Event) -> tuple[int, int, bool]:
     pid = int(event.pid)
     ts = int(event.ts)
-
     typ = int(event.type)
-    if typ not in LOW_SLOW_WEIGHTS:
-        return 0, 0, False
 
     path = event.filename.decode("utf-8", errors="replace")
-    if not path.startswith("/") or not is_protected_path(path):
+    if not is_protected_path(path):
+        return 0, 0, False
+
+    if typ not in LOW_SLOW_MODIFY_TYPES and typ not in LOW_SLOW_CONTEXT_TYPES:
         return 0, 0, False
 
     q = _low_slow[pid]
-    q.append((ts, typ, path))
+    q.append((ts, typ, os.path.normpath(path)))
 
     cutoff = ts - LOW_SLOW_WINDOW_NS
     while q and q[0][0] < cutoff:
         q.popleft()
 
-    score = 0
-    files = set()
+    if not q:
+        return 0, 0, False
+
+    events_seen = set()
+    modified_files = set()
+    modify_events = 0
+
+    first_ts = q[0][0]
+    last_ts = q[-1][0]
 
     for _, t, p in q:
-        score += LOW_SLOW_WEIGHTS.get(t, 0)
-        if p and p.startswith("/") and not p.startswith(("/proc/", "/sys/", "/run/", "/dev/")):
-            files.add(p)
+        events_seen.add(t)
 
-    triggered = score >= LOW_SLOW_MIN_SCORE and len(files) >= LOW_SLOW_MIN_FILES
-    return score, len(files), triggered
+        if t in LOW_SLOW_MODIFY_TYPES:
+            modify_events += 1
+            modified_files.add(p)
+
+    span_ns = max(0, last_ts - first_ts)
+    span_sec = span_ns / 1_000_000_000 if span_ns > 0 else 0.0
+
+    unique_modified = len(modified_files)
+
+    if span_sec <= 0:
+        files_per_sec = 0.0
+    else:
+        files_per_sec = unique_modified / span_sec
+
+    has_read_context = (
+        EventType.SCAN in events_seen
+        and EventType.OPEN in events_seen
+        and EventType.READ in events_seen
+    )
+
+    score = (
+        unique_modified * LOW_SLOW_FILE_WEIGHT
+        + modify_events * LOW_SLOW_MODIFY_EVENT_WEIGHT
+    )
+
+    triggered = (
+        has_read_context
+        and unique_modified >= LOW_SLOW_MIN_MODIFIED_FILES
+        and modify_events >= LOW_SLOW_MIN_MODIFY_EVENTS
+        and span_ns >= LOW_SLOW_MIN_SPAN_NS
+        and files_per_sec <= LOW_SLOW_MAX_FILES_PER_SEC
+        and score >= LOW_SLOW_MIN_SCORE
+    )
+
+    return score, unique_modified, triggered
 
 def entropy_of_bytes(data: bytes) -> float:
     if not data:
@@ -689,7 +745,7 @@ def main():
             "-Wno-macro-redefined",
             f"-I{bpf_dir}",
         ],
-        debug=0,
+        debug=0x0,
     )
 
     update_config(b)
@@ -756,8 +812,8 @@ def main():
         ])
 
         b['events'].open_ring_buffer(make_print_event(writer, kill_by_comm=args.kill_by_comm))
-        print("[*] DETECTOR_READY", flush=True)
-        print("[*] Printing events..., CTRL+C to exit...")
+        print("[DETECTOR] DETECTOR_READY", flush=True)
+        print("[DETECTOR] Printing events..., CTRL+C to exit...")
         print(
             "%-6s %-6s %-16s %-5s %-4s %-5s %-24s %-12s %-64s" %
             ("TS", "PID", "COMM", "TYPE", "FLAG", "PATT", "LAST8", "THRESHOLDS", "FILENAME")
