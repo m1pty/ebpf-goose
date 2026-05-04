@@ -91,7 +91,6 @@ mkdir -p "${BASE_WORK_DIR}" 2>/dev/null || {
   exit 126
 }
 
-# Не делаем обязательный chmod: в некоторых namespace это даёт Operation not permitted.
 chmod 0777 "${BASE_WORK_DIR}" 2>/dev/null || true
 
 work_dir="$(mktemp -d "${BASE_WORK_DIR}/run.XXXXXX")"
@@ -157,8 +156,6 @@ case "${sample_path}" in
 esac
 
 payload_name="$(basename "${elf_path}")"
-
-# Убираем потенциально неудобные символы из имени внутри sandbox.
 payload_name="${payload_name// /_}"
 payload_name="${payload_name//[$'\t\r\n']/}"
 

@@ -29,7 +29,6 @@ def diff(before: Dict[str, Any], after: Dict[str, Any]):
         else:
             unchanged.append(p)
 
-    # эвристика rename/move по inode
     renames: List[Tuple[str, str]] = []
     if created and deleted:
         b_inode = {b_files[p]["inode"]: p for p in deleted if p in b_files}

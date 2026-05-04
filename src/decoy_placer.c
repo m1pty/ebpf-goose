@@ -133,7 +133,6 @@ static int ensure_parent_dirs(const char *dir_path, mode_t mode) {
 	return 0;
 }
 
-/* ------------------------ RNG helpers ------------------------ */
 
 static int secure_random_bytes(unsigned char *buf, size_t len) {
 	if (!buf || len == 0) return -1;
@@ -141,7 +140,6 @@ static int secure_random_bytes(unsigned char *buf, size_t len) {
 	ssize_t n = getrandom(buf, len, 0);
 	if (n == (ssize_t)len) return 0;
 
-	// Fallback на /dev/urandom
 	int fd = open("/dev/urandom", O_RDONLY);
 	if (fd < 0) return -1;
 
@@ -174,11 +172,6 @@ static void bytes_to_hex(const unsigned char *in, size_t in_len, char *out, size
 	out[in_len * 2] = '\0';
 }
 
-/*
- * Генерация пары xattr:
- *  key   = trusted.<16 hex>  (8 байт -> 16 hex)
- *  value = <32 hex>          (16 байт -> 32 hex)
- */
 static int generate_random_attr_pair_into(char *key_out, size_t key_out_sz,
                                          char *val_out, size_t val_out_sz) {
 	unsigned char r1[8];
@@ -256,15 +249,6 @@ static int set_touch_xattr_fd(int fd) {
 	return 0;
 }
 
-/*
- * ИСПРАВЛЕНИЕ (владение/права):
- *  - добавлены target_uid/target_gid
- *  - права выставляются через fchmod(fd, 0777)
- *  - владение выставляется через fchown(fd, target_uid, target_gid)
- *
- * ДОБАВЛЕНО:
- *  - need_touch: если 1, ставим также TOUCH_ATTR_KEY/TOUCH_ATTR_VALUE
- */
 static int create_sparse_with_rules(
 	const char *full_path,
 	long long size,

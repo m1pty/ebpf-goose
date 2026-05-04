@@ -97,7 +97,7 @@ main() {
 
   (( min_depth >= 1 )) || die "min_depth >= 1"
   (( max_depth >= min_depth )) || die "max_depth must be >= min_depth"
-  (( target_files >= 1000 )) || die "target_files must be >= 1000 (по твоему требованию)"
+  (( target_files >= 1000 )) || die "target_files must be >= 1000"
   (( min_subdirs >= 1 )) || die "min_subdirs must be >= 1"
   (( max_subdirs >= min_subdirs )) || die "max_subdirs must be >= min_subdirs"
   (( min_files_dir >= 1 )) || die "min_files_per_dir must be >= 1"
