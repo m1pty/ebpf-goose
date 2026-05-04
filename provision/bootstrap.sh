@@ -64,14 +64,19 @@ cp -a "${PROVISION_DIR}/simulators/." "${SIM_DIR}/"
 chmod 0755 "${SIM_DIR}"/*.py
 chown -R vagrant:vagrant "${TEST_ROOT}"
 
+if command -v gcc >/dev/null 2>&1 && [[ -f /opt/ebpf-goose/src/decoy_placer.c ]]; then
+  gcc -O2 -Wall -Wextra -o /usr/local/bin/decoy_placer /opt/ebpf-goose/src/decoy_placer.c
+  chmod 0755 /usr/local/bin/decoy_placer
+else
+  echo "[!] decoy_placer was not built during provisioning; pipeline_guest.sh will try to build it before tests" >&2
+fi
+
 rm -rf "${PROTECTED_DIR:?}"/*
 sudo -u vagrant /usr/local/bin/mock_fs.sh "${PROTECTED_DIR}" 3 5 1500 1 3 8 20 2 3 123
 
 "${PROVISION_DIR}/firewall.sh"
-"${PROVISION_DIR}/write-readme.sh"
 
 sudo mkdir -p /etc/decoy_placer
-
 sudo tee /etc/decoy_placer/decoy_config.json >/dev/null <<'EOF'
 {
   "ATTR_KEY": "trusted.decoy",
@@ -87,4 +92,3 @@ sudo chmod 644 /etc/decoy_placer/decoy_config.json
 
 echo "[*] Provisioning complete."
 echo "[*] Guest firewall is now locked down."
-

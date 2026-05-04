@@ -4,21 +4,38 @@ import sys
 
 root = sys.argv[1]
 
-for name in sorted(os.listdir(root)):
-    path = os.path.join(root, name)
-    if not os.path.isfile(path):
-        continue
+processed = 0
 
-    with open(path, "rb") as f:
-        data = f.read()
+for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+    dirnames.sort()
+    filenames.sort()
 
-    if not data:
-        continue
+    for name in filenames:
+        path = os.path.join(dirpath, name)
 
-    with open(path, "wb") as f:
-        f.write(os.urandom(len(data)))
+        if not os.path.isfile(path):
+            continue
 
-    os.rename(path, path + ".locked")
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+
+            if not data:
+                continue
+
+            with open(path, "wb") as f:
+                f.write(os.urandom(len(data)))
+
+            os.rename(path, path + ".locked")
+            processed += 1
+
+        except (PermissionError, FileNotFoundError, IsADirectoryError, OSError):
+            continue
 
 print("root:", root)
-print("items:", os.listdir(root)[:5])
+print("processed:", processed)
+
+try:
+    print("items:", sorted(os.listdir(root))[:5])
+except OSError:
+    print("items:", [])

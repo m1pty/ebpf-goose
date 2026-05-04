@@ -236,7 +236,6 @@ static __always_inline void analyze_stats(config_t *conf, pidstat_t *stats, even
                 flags->pattern_id = (u32)i + 1;
                 flags->severity = S_MAJOR;
                 stats->pattern_counts++;
-                stats->event_bitmap = BITMAP_INIT;
                 break;
             }
         }

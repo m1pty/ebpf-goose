@@ -31,28 +31,4 @@ Vagrant.configure("2") do |config|
     find /tmp/ebpf-goose-provision -type f -name '*.sh' -exec chmod 0755 {} \;
     /tmp/ebpf-goose-provision/bootstrap.sh
   SHELL
-
-  config.vm.post_up_message = <<-MSG
-VM is provisioned.
-
-Project:
-  /opt/ebpf-goose
-
-Protected fake filesystem:
-  /home/vagrant/ransom-test/protected
-
-Run detector:
-  cd /opt/ebpf-goose/src
-  sudo python3 detector.py --bpf ./bpf.c --log ./log.csv /home/vagrant/ransom-test/protected
-
-Run simulators inside bubblewrap:
-  run-sim-bwrap sim_fast.py /protected
-  run-sim-bwrap sim_low_slow.py /protected 3
-  run-sim-bwrap sim_intermittent.py /protected 3
-
-Regenerate fake filesystem:
-  sudo -u vagrant mock_fs.sh /home/vagrant/ransom-test/protected 5 10 5000 2 5 20 60 3 6 123
-
-Network is blocked inside the guest after provisioning.
-  MSG
 end

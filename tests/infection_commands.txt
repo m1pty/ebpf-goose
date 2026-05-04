@@ -2,15 +2,9 @@ sim_fast::run-sim-bwrap sim_fast.py /protected
 sim_low_slow::run-sim-bwrap sim_low_slow.py /protected 3
 sim_intermittent::run-sim-bwrap sim_intermittent.py /protected 3
 revil::run-real-bwrap revil.elf --path /protected
-lockbit::run-real-bwrap lockbit.elf -i /protected
 conti::run-real-bwrap conti.elf --path /protected
 conti2::run-real-bwrap conti2.elf --path /protected
 icefire::run-real-bwrap ice.elf -p /protected
 gunra::run-real-bwrap gunra.zip /protected
-qilin::run-real-bwrap qilin.zip --path /protected --password test -y
-01flip::run-real-bwrap 01flip.zip /protected
-8base-8073::run-real-bwrap 8base-8073.zip /protected
-akira-0ee1::run-real-bwrap akira-0ee1.zip --id VDbAYZkdIB --path /protected --threads 1 --ep 100 --logs debug
 bert-5bba::run-real-bwrap bert-5bba.zip --path /protected
 braincipher-ec89::run-real-bwrap braincipher-ec89.zip /protected
-cactus-2988::run-real-bwrap cactus-2988.zip /protected

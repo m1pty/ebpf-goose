@@ -64,9 +64,10 @@ def update_patterns(b: BPF):
             Pattern(0x000B0345, 0x000FFFFF),  # SCAN, OPEN, READ, WRITE, RENAME
             Pattern(0x000B0314, 0x000FFFFF),  # SCAN, OPEN, READ, CREATE, WRITE
             Pattern(0x00B04345, 0x00FFFFFF),  # SCAN, OPEN, WRITE, READ, WRITE, RENAME
+            Pattern(0x00B03435, 0x00FFFFFF),  # SCAN, OPEN, READ, WRITE, READ, RENAME
+            Pattern(0x00703434, 0x00FFFFFF),  # CHMOD, OPEN, READ, WRITE, READ, WRITE
             Pattern(0x00084345, 0x000FFFFF),  # ENCRYPT, WRITE, READ, WRITE, RENAME
             Pattern(0x00000345, 0x00000FFF),  # READ, WRITE, RENAME
-            Pattern(0x00000082, 0x000000FF),  # ENCRYPT, DELETE
             Pattern(0x00034034, 0x00FFFFFF),  # OPEN, READ, WRITE, OPEN, READ, WRITE
             Pattern(0x00003434, 0x000FFFFF),  # OPEN, READ, WRITE, READ, WRITE
             Pattern(0x00000148, 0x00000FFF),  # CREATE, WRITE, ENCRYPT
@@ -109,10 +110,7 @@ def runas_root() -> bool:
 # DECOYS INTEGRATION
 
 def load_decoy_config(config_path: str) -> Tuple[str, str]:
-    """
-    Ожидается JSON:
-      { "ATTR_KEY": "trusted.<...>", "ATTR_VALUE": "<...>" }
-    """
+    # { "ATTR_KEY": "trusted.<...>", "ATTR_VALUE": "<...>" }
     with open(config_path, "r", encoding="utf-8") as f:
         cfg = json.load(f)
 
@@ -143,9 +141,6 @@ def call_decoy_placer(
 
 
 def scan_decoys_by_xattr(roots: List[str], attr_key: str, attr_value: str) -> Tuple[List[str], List[str]]:
-    """
-    Возвращает (decoy_files, decoy_dirs) по факту наличия xattr key=value.
-    """
     decoy_files: List[str] = []
     decoy_dirs: List[str] = []
 
@@ -190,9 +185,6 @@ def scan_decoys_by_xattr(roots: List[str], attr_key: str, attr_value: str) -> Tu
 
 
 def save_decoy_list(path: str, decoy_files: List[str], decoy_dirs: List[str]) -> None:
-    """
-    Формат: одна строка = "file:<path>" или "directory:<path>"
-    """
     with open(path, "w", encoding="utf-8") as f:
         for d in decoy_dirs:
             f.write(f"directory:{d}\n")
@@ -200,29 +192,172 @@ def save_decoy_list(path: str, decoy_files: List[str], decoy_dirs: List[str]) ->
             f.write(f"file:{p}\n")
 
 
-# ----------------------------- Kill helpers -----------------------------
+# KILL HELPERS
 
-_killed = set()
-_low_slow = defaultdict(deque)
+_killed_pids = set()
+_killed_pgids = set()
 
-_PROTECTED_ROOTS = []
+_proc_meta = OrderedDict()
+_PROC_META_MAX = 8192
+
+_PROTECTED_ROOTS: List[str] = []
+_PROTECTED_ALIASES: List[Tuple[str, str]] = []
+
+_PATH_RESOLVE_CACHE = OrderedDict()
+_PATH_RESOLVE_CACHE_MAX = 8192
+
+def proc_meta_put(pid: int, pgid: int, comm: str, ts: int):
+    if pid <= 1 or pgid <= 1:
+        return
+
+    _proc_meta[pid] = {
+        "pgid": int(pgid),
+        "comm": comm,
+        "ts": int(ts),
+    }
+    _proc_meta.move_to_end(pid)
+
+    while len(_proc_meta) > _PROC_META_MAX:
+        _proc_meta.popitem(last=False)
+
+
+def proc_meta_get(pid: int):
+    meta = _proc_meta.get(pid)
+    if meta is not None:
+        _proc_meta.move_to_end(pid)
+    return meta
+
 
 def normalize_roots(roots: List[str]) -> List[str]:
-    out = []
-    for r in roots:
-        try:
-            out.append(os.path.realpath(r))
-        except OSError:
-            pass
-    return out
+    out = set()
 
-# checks if file path  is under-protected by algo
+    for r in roots:
+        if not r:
+            continue
+        try:
+            out.add(os.path.realpath(os.path.abspath(r)))
+        except OSError:
+            continue
+
+    return sorted(out)
+
+
+def build_protected_aliases(roots: List[str]) -> List[Tuple[str, str]]:
+    aliases = []
+
+    for host_root in roots:
+        host_root = os.path.normpath(host_root)
+        base = os.path.basename(host_root.rstrip(os.sep))
+
+        if base:
+            aliases.append((os.sep + base, host_root))
+
+        aliases.append((host_root, host_root))
+
+    aliases.sort(key=lambda x: len(x[0]), reverse=True)
+    return aliases
+
+
+def _path_under(path: str, root: str) -> bool:
+    path = os.path.normpath(path)
+    root = os.path.normpath(root)
+    return path == root or path.startswith(root + os.sep)
+
+
 def is_protected_path(path: str) -> bool:
-    if not path.startswith("/"):
+    if not path or not path.startswith(os.sep):
         return False
 
-    return any(path == root or path.startswith(root + os.sep) for root in _PROTECTED_ROOTS)
+    path = os.path.normpath(path)
+    return any(_path_under(path, root) for root in _PROTECTED_ROOTS)
 
+
+def _cache_get(key):
+    try:
+        val = _PATH_RESOLVE_CACHE[key]
+        _PATH_RESOLVE_CACHE.move_to_end(key)
+        return val
+    except KeyError:
+        return None
+
+
+def _cache_put(key, val):
+    _PATH_RESOLVE_CACHE[key] = val
+    _PATH_RESOLVE_CACHE.move_to_end(key)
+
+    while len(_PATH_RESOLVE_CACHE) > _PATH_RESOLVE_CACHE_MAX:
+        _PATH_RESOLVE_CACHE.popitem(last=False)
+
+
+def apply_protected_alias(raw_path: str) -> Optional[str]:
+    if not raw_path or not raw_path.startswith(os.sep):
+        return None
+
+    raw_path = os.path.normpath(raw_path)
+
+    for guest_root, host_root in _PROTECTED_ALIASES:
+        guest_root = os.path.normpath(guest_root)
+        host_root = os.path.normpath(host_root)
+
+        if raw_path == guest_root:
+            return host_root
+
+        if raw_path.startswith(guest_root + os.sep):
+            suffix = raw_path[len(guest_root):].lstrip(os.sep)
+            return os.path.normpath(os.path.join(host_root, suffix))
+
+    return None
+
+
+def normalize_event_path(pid: int, raw_path: str) -> Optional[str]:
+    if not raw_path:
+        return None
+
+    path = os.path.normpath(raw_path)
+    if not path.startswith(os.sep):
+        return None
+
+    pid = int(pid)
+    if is_protected_path(path):
+        return path
+
+    cache_key = (pid, path)
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        return cached
+
+    resolved = None
+    proc_root_path = os.path.join(f"/proc/{pid}/root", path.lstrip(os.sep))
+
+    try:
+        if os.path.exists(proc_root_path):
+            rp = os.path.realpath(proc_root_path)
+            rp = os.path.normpath(rp)
+
+            if is_protected_path(rp):
+                resolved = rp
+    except OSError:
+        resolved = None
+
+    if resolved is None:
+        aliased = apply_protected_alias(path)
+        if aliased and is_protected_path(aliased):
+            resolved = aliased
+
+    if resolved is not None:
+        _cache_put(cache_key, resolved)
+
+    return resolved
+
+
+def protected_event_path(event: Event) -> Optional[str]:
+    raw = event.filename.decode("utf-8", errors="replace")
+    path = normalize_event_path(int(event.pid), raw)
+
+    if path and is_protected_path(path):
+        return path
+
+    return None
 
 _entropy_cache = OrderedDict()
 _entropy_last_check = OrderedDict()
@@ -246,88 +381,6 @@ def entropy_cache_put(path: str, profile) -> None:
     while len(_entropy_cache) > ENTROPY_CACHE_MAX:
         _entropy_cache.popitem(last=False)
 
-LOW_SLOW_MODIFY_TYPES = {
-    EventType.CREATE,
-    EventType.WRITE,
-    EventType.RENAME,
-    EventType.DELETE,
-    EventType.ENCRYPT,
-}
-
-LOW_SLOW_CONTEXT_TYPES = {
-    EventType.SCAN,
-    EventType.OPEN,
-    EventType.READ,
-}
-
-
-def low_slow_score(event: Event) -> tuple[int, int, bool]:
-    pid = int(event.pid)
-    ts = int(event.ts)
-    typ = int(event.type)
-
-    path = event.filename.decode("utf-8", errors="replace")
-    if not is_protected_path(path):
-        return 0, 0, False
-
-    if typ not in LOW_SLOW_MODIFY_TYPES and typ not in LOW_SLOW_CONTEXT_TYPES:
-        return 0, 0, False
-
-    q = _low_slow[pid]
-    q.append((ts, typ, os.path.normpath(path)))
-
-    cutoff = ts - LOW_SLOW_WINDOW_NS
-    while q and q[0][0] < cutoff:
-        q.popleft()
-
-    if not q:
-        return 0, 0, False
-
-    events_seen = set()
-    modified_files = set()
-    modify_events = 0
-
-    first_ts = q[0][0]
-    last_ts = q[-1][0]
-
-    for _, t, p in q:
-        events_seen.add(t)
-
-        if t in LOW_SLOW_MODIFY_TYPES:
-            modify_events += 1
-            modified_files.add(p)
-
-    span_ns = max(0, last_ts - first_ts)
-    span_sec = span_ns / 1_000_000_000 if span_ns > 0 else 0.0
-
-    unique_modified = len(modified_files)
-
-    if span_sec <= 0:
-        files_per_sec = 0.0
-    else:
-        files_per_sec = unique_modified / span_sec
-
-    has_read_context = (
-        EventType.SCAN in events_seen
-        and EventType.OPEN in events_seen
-        and EventType.READ in events_seen
-    )
-
-    score = (
-        unique_modified * LOW_SLOW_FILE_WEIGHT
-        + modify_events * LOW_SLOW_MODIFY_EVENT_WEIGHT
-    )
-
-    triggered = (
-        has_read_context
-        and unique_modified >= LOW_SLOW_MIN_MODIFIED_FILES
-        and modify_events >= LOW_SLOW_MIN_MODIFY_EVENTS
-        and span_ns >= LOW_SLOW_MIN_SPAN_NS
-        and files_per_sec <= LOW_SLOW_MAX_FILES_PER_SEC
-        and score >= LOW_SLOW_MIN_SCORE
-    )
-
-    return score, unique_modified, triggered
 
 def entropy_of_bytes(data: bytes) -> float:
     if not data:
@@ -353,7 +406,7 @@ def file_entropy_profile(path: str):
         size = os.path.getsize(path)
         if size <= 0:
             return None
-        
+
         if size < ENTROPY_MIN_FILE_SIZE:
             return None
 
@@ -391,14 +444,130 @@ def file_entropy_profile(path: str):
     except (OSError, PermissionError, FileNotFoundError):
         return None
 
+_low_slow = defaultdict(deque)
+_low_slow_file_state = defaultdict(dict)
+
+LOW_SLOW_MODIFY_TYPES = {
+    EventType.CREATE,
+    EventType.WRITE,
+    EventType.RENAME,
+    EventType.DELETE,
+    EventType.ENCRYPT,
+}
+
+LOW_SLOW_CONTEXT_TYPES = {
+    EventType.OPEN,
+    EventType.READ,
+    EventType.SCAN,
+}
+
+LOW_SLOW_RELEVANT_TYPES = LOW_SLOW_MODIFY_TYPES | LOW_SLOW_CONTEXT_TYPES
+
+
+def _event_bit(t: int) -> int:
+    return 1 << int(t)
+
+
+LOW_SLOW_OPEN_READ_MASK = (
+    _event_bit(EventType.OPEN)
+    | _event_bit(EventType.READ)
+)
+
+LOW_SLOW_CONTEXT_MASK = (
+    _event_bit(EventType.OPEN)
+    | _event_bit(EventType.READ)
+    | _event_bit(EventType.SCAN)
+)
+
+LOW_SLOW_MODIFY_MASK = 0
+for _t in LOW_SLOW_MODIFY_TYPES:
+    LOW_SLOW_MODIFY_MASK |= _event_bit(_t)
+
+
+def low_slow_score(event: Event) -> tuple[int, int, bool]:
+    pid = int(event.pid)
+    ts = int(event.ts)
+    typ = int(event.type)
+
+    if typ not in LOW_SLOW_RELEVANT_TYPES:
+        return 0, 0, False
+
+    path = protected_event_path(event)
+    if path is None:
+        return 0, 0, False
+
+    cutoff = ts - LOW_SLOW_WINDOW_NS
+
+    file_state = _low_slow_file_state[pid]
+    st = file_state.get(path)
+
+    if st is None:
+        st = {
+            "seen_mask": 0,
+            "first_ts": ts,
+            "last_ts": ts,
+            "counted": False,
+        }
+        file_state[path] = st
+
+    st["seen_mask"] = int(st["seen_mask"]) | _event_bit(typ)
+    st["last_ts"] = ts
+
+    seen_mask = int(st["seen_mask"])
+
+    has_open_read = (seen_mask & LOW_SLOW_OPEN_READ_MASK) == LOW_SLOW_OPEN_READ_MASK
+    has_modify = bool(seen_mask & LOW_SLOW_MODIFY_MASK)
+    is_modify = typ in LOW_SLOW_MODIFY_TYPES
+
+    if has_open_read and has_modify and not st["counted"]:
+        _low_slow[pid].append((ts, path, typ))
+        st["counted"] = True
+
+    q = _low_slow[pid]
+
+    while q and q[0][0] < cutoff:
+        q.popleft()
+
+    stale_paths = [
+        p for p, s in file_state.items()
+        if int(s.get("last_ts", 0)) < cutoff
+    ]
+
+    for p in stale_paths:
+        file_state.pop(p, None)
+
+    if not q:
+        return 0, 0, False
+
+    unique_files = {p for _, p, _ in q}
+    files = len(unique_files)
+    modify_events = len(q)
+
+    first_ts = q[0][0]
+    last_ts = q[-1][0]
+
+    span_ns = max(0, last_ts - first_ts)
+    span_sec = span_ns / 1_000_000_000 if span_ns > 0 else 0.0
+    files_per_sec = files / span_sec if span_sec > 0 else 0.0
+
+    score = files * LOW_SLOW_FILE_WEIGHT + modify_events * LOW_SLOW_MODIFY_EVENT_WEIGHT
+
+    triggered = (
+        files >= LOW_SLOW_MIN_MODIFIED_FILES
+        and modify_events >= LOW_SLOW_MIN_MODIFY_EVENTS
+        and span_ns >= LOW_SLOW_MIN_SPAN_NS
+        and files_per_sec <= LOW_SLOW_MAX_FILES_PER_SEC
+        and score >= LOW_SLOW_MIN_SCORE
+    )
+
+    return score, files, triggered
 
 def entropy_marker(event: Event):
-    path = event.filename.decode("utf-8", errors="replace")
-
     if int(event.type) != EventType.WRITE:
         return None, None, False
 
-    if not path.startswith("/") or not is_protected_path(path):
+    path = protected_event_path(event)
+    if path is None:
         return None, None, False
 
     ts = int(event.ts)
@@ -432,10 +601,8 @@ def entropy_marker(event: Event):
 
     return before, after, hit
 
+
 def get_cmdline_argv(pid: int) -> List[str]:
-    """
-    Return argv vector from /proc/<pid>/cmdline, split by \\0.
-    """
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as f:
             raw = f.read()
@@ -458,11 +625,6 @@ def is_python_like(argv0: str) -> bool:
 
 
 def cmdline_signature(argv: List[str]) -> Tuple[str, ...]:
-    """
-    Signature used for safe kill-by-comm:
-      - for python-like: (argv0, argv1) i.e. interpreter + script path
-      - otherwise: (argv0,)
-    """
     if not argv:
         return tuple()
     if is_python_like(argv[0]) and len(argv) >= 2:
@@ -470,11 +632,54 @@ def cmdline_signature(argv: List[str]) -> Tuple[str, ...]:
     return (argv[0],)
 
 
-import os
-import sys
-from app.constants import *
+def proc_pgid(pid: int) -> int:
+    try:
+        return os.getpgid(pid)
+    except (ProcessLookupError, PermissionError, OSError):
+        return -1
+
+
+def proc_children(pid: int) -> List[int]:
+    try:
+        path = f"/proc/{pid}/task/{pid}/children"
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            s = f.read().strip()
+        if not s:
+            return []
+        return [int(x) for x in s.split() if x.isdigit()]
+    except Exception:
+        return []
+
+
+def collect_descendants(pid: int) -> List[int]:
+    out = []
+    stack = proc_children(pid)
+    seen = set()
+
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        out.append(cur)
+        stack.extend(proc_children(cur))
+
+    return out
+
 
 def safe_kill(pid: int) -> bool:
+    if pid <= 1:
+        return False
+
+    my_pid = os.getpid()
+    if pid == my_pid:
+        return False
+
+    if pid in _killed_pids:
+        return False
+
+    _killed_pids.add(pid)
+
     try:
         os.kill(pid, signal.SIGKILL)
         return True
@@ -484,65 +689,38 @@ def safe_kill(pid: int) -> bool:
         return False
 
 
-def kill_process_group(pid: int):
-    try:
-        pgid = os.getpgid(pid)
-    except (ProcessLookupError, PermissionError, OSError):
-        return
-    if pgid <= 0 or pgid in _killed:
-        return
-    _killed.add(pgid)
+def safe_killpg(pgid: int) -> bool:
+    if pgid <= 1:
+        return False
+
+    my_pgid = proc_pgid(os.getpid())
+    if pgid == my_pgid:
+        return False
+
+    if pgid in _killed_pgids:
+        return False
+
+    _killed_pgids.add(pgid)
+
     try:
         os.killpg(pgid, signal.SIGKILL)
+        return True
     except (ProcessLookupError, PermissionError):
-        pass
+        return False
     except Exception:
-        pass
-
-
-def kill_children_procfs(pid: int):
-    """
-    Recursively kill children using /proc/<pid>/task/<pid>/children.
-    """
-    def read_children(ppid: int) -> List[int]:
-        try:
-            path = f"/proc/{ppid}/task/{ppid}/children"
-            with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                s = f.read().strip()
-            if not s:
-                return []
-            out = []
-            for x in s.split():
-                if x.isdigit():
-                    out.append(int(x))
-            return out
-        except Exception:
-            return []
-
-    stack = [pid]
-    seen = set([pid])
-    while stack:
-        cur = stack.pop()
-        for ch in read_children(cur):
-            if ch in seen or ch in _killed:
-                continue
-            seen.add(ch)
-            stack.append(ch)
-            _killed.add(ch)
-            safe_kill(ch)
+        return False
 
 
 def kill_by_comm_with_cmdline(comm_name: str, target_sig: Tuple[str, ...], exclude_pid: int):
-    """
-    Kill processes with same comm, but only if cmdline signature matches target_sig.
-    This prevents "kill all python" when the ransomware is run via python.
-    """
     my_pid = os.getpid()
+
     for proc_entry in os.listdir("/proc"):
         if not proc_entry.isdigit():
             continue
+
         pid = int(proc_entry)
-        if pid in _killed or pid == my_pid or pid == exclude_pid:
+
+        if pid in _killed_pids or pid == my_pid or pid == exclude_pid:
             continue
 
         try:
@@ -556,33 +734,50 @@ def kill_by_comm_with_cmdline(comm_name: str, target_sig: Tuple[str, ...], exclu
 
         argv = get_cmdline_argv(pid)
         sig = cmdline_signature(argv)
+
         if sig and target_sig and sig == target_sig:
-            _killed.add(pid)
             safe_kill(pid)
 
 
 def kill_process_tree(pid: int, comm_name: str, kill_by_comm: bool):
-    """
-    Fast containment:
-      1) SIGKILL pid
-      2) kill process group
-      3) (optional) kill by comm BUT only with cmdline signature match
-      4) kill children
-    """
-    if pid in _killed:
-        return
-    _killed.add(pid)
+    result = {
+        "pid": pid,
+        "pgid": -1,
+        "descendants": 0,
+        "killpg": False,
+        "killpid": False,
+    }
 
-    # capture signature from the triggering PID
+    if pid <= 1:
+        return result
+
     argv = get_cmdline_argv(pid)
     sig = cmdline_signature(argv)
 
-    safe_kill(pid) # pid
-    kill_process_group(pid) # pgid
+    pgid = proc_pgid(pid)
+
+    if pgid <= 1:
+        meta = proc_meta_get(pid)
+        if meta:
+            pgid = int(meta.get("pgid", -1))
+
+    descendants = collect_descendants(pid)
+
+    result["pgid"] = pgid
+    result["descendants"] = len(descendants)
+
+    if pgid > 1:
+        result["killpg"] = safe_killpg(pgid)
+
+    result["killpid"] = safe_kill(pid)
+
+    for ch in descendants:
+        safe_kill(ch)
+
     if kill_by_comm and comm_name and sig:
         kill_by_comm_with_cmdline(comm_name, sig, exclude_pid=pid)
 
-    kill_children_procfs(pid)
+    return result
 
 
 def save_data(
@@ -617,6 +812,11 @@ def save_data(
         event.filename.decode('utf-8', errors='replace')
     ])
 
+import time
+from datetime import datetime, timezone
+
+def now_iso():
+    return datetime.now(timezone.utc).isoformat()
 
 def make_print_event(writer: csv.writer, kill_by_comm: bool):
     def _print_event(_ctx, data, _size):
@@ -625,6 +825,12 @@ def make_print_event(writer: csv.writer, kill_by_comm: bool):
             return
 
         comm = event.comm.decode('utf-8', errors='replace')
+
+        event_pid = int(event.pid)
+        pgid_now = proc_pgid(event_pid)
+        if pgid_now > 1:
+            proc_meta_put(event_pid, pgid_now, comm, int(event.ts))
+
         patt = decode_pattern(event.flags.pattern_id)
         thr_s = decode_thresholds(event.flags.thresholds_crossed)
 
@@ -639,8 +845,8 @@ def make_print_event(writer: csv.writer, kill_by_comm: bool):
             thr_s,
             event.filename.decode('utf-8', errors='replace')
         ))
-        ent_before, ent_after, entropy_hit = entropy_marker(event)
         ls_score, ls_files, low_slow_hit = low_slow_score(event)
+        ent_before, ent_after, entropy_hit = entropy_marker(event)
 
         save_data(
             writer,
@@ -675,21 +881,26 @@ def make_print_event(writer: csv.writer, kill_by_comm: bool):
             or (entropy_hit and int(event.type) in (EventType.WRITE, EventType.RENAME))
         )
 
-        if low_slow_hit:
+        event_pid = int(event.pid)
+        if low_slow_hit and event_pid not in _killed_pids:
             print(
-                f"[LOW-SLOW] pid={event.pid} comm={comm} "
+                f"[LOW-SLOW] pid={event_pid} comm={comm} "
                 f"score={ls_score} files={ls_files} "
                 f"entropy={int(entropy_hit)} "
                 f"path={event.filename.decode('utf-8', errors='replace')}",
                 file=sys.stderr
             )
 
-        if should_kill and event.pid not in _killed:
-            kill_process_tree(event.pid, comm_name=comm, kill_by_comm=kill_by_comm)
+        if should_kill and event_pid not in _killed_pids:
+            kill_info = kill_process_tree(event_pid, comm_name=comm, kill_by_comm=kill_by_comm)
 
             print(
-                f"[ALERT] killed pid={event.pid} comm={comm} "
-                f"pattern={patt} thresholds={thr_s} "
+                f"{now_iso()} [ALERT] killed pid={event_pid} "
+                f"pgid={kill_info['pgid']} "
+                f"killpg={int(kill_info['killpg'])} "
+                f"killpid={int(kill_info['killpid'])} "
+                f"desc={kill_info['descendants']} "
+                f"comm={comm} pattern={patt} thresholds={thr_s} "
                 f"seen={decode_thresholds(event.flags.events_seen)} "
                 f"low_slow={int(low_slow_hit)} entropy={int(entropy_hit)} "
                 f"ls_score={ls_score} ls_files={ls_files}",
@@ -715,8 +926,10 @@ def main():
 
     args = parse_args()
 
-    global _PROTECTED_ROOTS
+    global _PROTECTED_ROOTS, _PROTECTED_ALIASES
+
     _PROTECTED_ROOTS = normalize_roots(args.roots)
+    _PROTECTED_ALIASES = build_protected_aliases(_PROTECTED_ROOTS)
 
     if args.generate_decoys:
         call_decoy_placer(args.decoy_placer, args.decoy_config, args.roots)
@@ -736,6 +949,7 @@ def main():
     print(f"[*] Decoys found: dirs={len(decoy_dirs)} files={len(decoy_files)}")
     print(f"[*] Decoy list saved to: {args.decoy_list_out}")
     print(f"[*] kill policy: pattern_id>0 AND per-file observed events include O--RWN------")
+    print(f"[*] kill mode: process-group first, then pid/descendants")
     print(f"[*] kill-by-comm: {'ON (cmdline-checked)' if args.kill_by_comm else 'OFF'}")
 
     bpf_dir = os.path.dirname(os.path.abspath(args.bpf))

@@ -1,18 +1,4 @@
 #!/usr/bin/env bash
-# mock_fs.sh — генератор ОБШИРНОЙ файловой системы под тесты ransomware/eBPF
-#
-# Гарантии:
-#  - реальная глубина дерева попадает в диапазон [min_depth..max_depth]
-#  - создаёт минимум target_files файлов (обычно чуть больше)
-#  - имена поддиректорий уникальные -> нет "схлопывания" дерева
-#
-# Usage:
-#   ./mock_fs.sh <root> <min_depth> <max_depth> <target_files> [min_subdirs] [max_subdirs] [min_files_per_dir] [max_files_per_dir] [spike_prob] [spike_extra_dirs] [seed]
-#
-# Примеры:
-#   rm -rf ./test-dir
-#   ./mock_fs.sh ./test-dir 5 10 5000  2 5  20 60  3 6  123
-#
 set -euo pipefail
 
 die(){ echo "[-] $*" >&2; exit 2; }
@@ -23,13 +9,13 @@ seed_rng() {
   [[ -n "$seed" ]] && RANDOM=$((seed % 32768))
 }
 
-rand_between(){ # inclusive
+rand_between(){
   local lo="$1" hi="$2"
   ((hi < lo)) && die "rand_between: hi < lo ($hi < $lo)"
   echo $(( lo + (RANDOM % (hi - lo + 1)) ))
 }
 
-# --- ransomware-ish extensions ---
+# ransomware-ish exts
 EXT_TEXT=(txt rtf csv conf ini cfg yaml yml json xml sql log md tex)
 EXT_DOCS=(doc docx xls xlsx ppt pptx pdf odt ods odp)
 EXT_MEDIA=(jpg jpeg png gif tiff bmp raw heic mp3 wav flac mp4 mov mkv avi)
@@ -129,13 +115,10 @@ main() {
   echo "    files/dir:   $min_files_dir..$max_files_dir"
   [[ -n "$seed" ]] && echo "    seed=$seed"
 
-  # Выбираем реальную глубину в диапазоне, чтобы не было "случайно 4"
   local real_depth
   real_depth="$(rand_between "$min_depth" "$max_depth")"
   echo "    chosen_real_depth=$real_depth"
 
-  # Строим каркас дерева (BFS), гарантируя глубину real_depth и умеренную ширину
-  # Затем наполняем файлами до target_files, распределяя по всем директориям.
   local -a dirs=("$root")
   local -a newdirs=()
   local dir_counter=0
@@ -151,7 +134,6 @@ main() {
 
       for ((i=1; i<=n; i++)); do
         dir_counter=$((dir_counter + 1))
-        # Уникальные имена -> нет коллизий и "схлопывания"
         local sub="${d}/d${depth}_$dir_counter"
         mkdir -p "$sub"
         newdirs+=("$sub")
@@ -160,10 +142,7 @@ main() {
     dirs=("${newdirs[@]}")
   done
 
-  # Собираем все директории для заполнения файлами
   mapfile -t all_dirs < <(find "$root" -type d)
-
-  # Сначала сделаем "много файлов везде" базово, чтобы распределение было правдоподобным
   local files_created=0
   for d in "${all_dirs[@]}"; do
     local k
@@ -173,8 +152,6 @@ main() {
     done
   done
   files_created="$(find "$root" -type f | wc -l)"
-
-  # Если всё ещё меньше target_files — дозаливаем равномерно
   while (( files_created < target_files )); do
     local idx=$((RANDOM % ${#all_dirs[@]}))
     gen_one_file "${all_dirs[$idx]}"

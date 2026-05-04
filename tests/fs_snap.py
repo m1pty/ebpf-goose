@@ -33,17 +33,13 @@ def snapshot_tree(root: str, follow_symlinks: bool = False) -> Dict[str, FileMet
     return snap
 
 def main():
-    ap = argparse.ArgumentParser(description="Снять состояние дерева файлов (быстрый stat-снимок).")
-    ap.add_argument("--root", required=True, help="Каталог для снимка")
-    ap.add_argument("--out", required=True, help="Файл JSON для сохранения снимка (рекомендуется в tests/)")
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--root", required=True, help="Catalog for snap sources")
+    ap.add_argument("--out", required=True, help="JSON-file with snapshot")
     ap.add_argument("--follow-symlinks", action="store_true")
     args = ap.parse_args()
 
     out_abs = os.path.abspath(args.out)
-    # (опционально) защита от записи в /vagrant
-    if out_abs.startswith("/vagrant/"):
-        raise SystemExit("Отказ: запись в /vagrant запрещена (read-only). Укажи путь в /home/vagrant/.../tests/")
-
     root_abs = os.path.abspath(args.root)
     snap = snapshot_tree(root_abs, follow_symlinks=args.follow_symlinks)
 

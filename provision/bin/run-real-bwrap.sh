@@ -187,6 +187,7 @@ mkdir -p "${sandbox_cwd}"
 exec bwrap \
   --die-with-parent \
   --unshare-all \
+  --new-session \
   --proc /proc \
   --dev /dev \
   --tmpfs /tmp \

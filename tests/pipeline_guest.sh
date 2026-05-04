@@ -31,6 +31,9 @@ NGRAM_STATS="${TESTS_DIR}/ngram_stats.py"
 
 BPF_FILE="${SRC_DIR}/bpf.c"
 DETECTOR="${SRC_DIR}/detector.py"
+DECOY_PLACER_SRC="${SRC_DIR}/decoy_placer.c"
+DECOY_PLACER_BIN="${DECOY_PLACER_BIN:-/usr/local/bin/decoy_placer}"
+DECOY_CONFIG="${DECOY_CONFIG:-/etc/decoy_placer/decoy_config.json}"
 
 dump_detector_logs() {
   local test_dir_arg="${1}"
@@ -58,11 +61,59 @@ dump_detector_logs() {
   ls -lah "${test_dir_arg}/detector.csv" >&2 2>/dev/null || true
   head -n 20 "${test_dir_arg}/detector.csv" >&2 2>/dev/null || true
 
+  echo "---------- decoy_placer.stdout.log ----------" >&2
+  cat "${test_dir_arg}/decoy_placer.stdout.log" >&2 2>/dev/null || true
+
+  echo "---------- decoy_placer.stderr.log ----------" >&2
+  cat "${test_dir_arg}/decoy_placer.stderr.log" >&2 2>/dev/null || true
+
   echo "---------- decoys.list ----------" >&2
   ls -lah "${test_dir_arg}/decoys.list" >&2 2>/dev/null || true
   head -n 20 "${test_dir_arg}/decoys.list" >&2 2>/dev/null || true
 
   echo "==========================================" >&2
+}
+
+ensure_decoy_placer() {
+  if [[ -x "${DECOY_PLACER_BIN}" ]]; then
+    return 0
+  fi
+
+  if [[ ! -f "${DECOY_PLACER_SRC}" ]]; then
+    echo "[-] decoy_placer source not found: ${DECOY_PLACER_SRC}" >&2
+    exit 1
+  fi
+
+  if ! command -v gcc >/dev/null 2>&1; then
+    echo "[-] gcc is required to build decoy_placer" >&2
+    exit 1
+  fi
+
+  echo "[DECOY] building decoy_placer -> ${DECOY_PLACER_BIN}"
+  sudo gcc -O2 -Wall -Wextra -o "${DECOY_PLACER_BIN}" "${DECOY_PLACER_SRC}"
+  sudo chmod 0755 "${DECOY_PLACER_BIN}"
+}
+
+generate_decoys_for_test() {
+  local root_dir="$1"
+  local out_dir="$2"
+
+  ensure_decoy_placer
+
+  if [[ ! -f "${DECOY_CONFIG}" ]]; then
+    echo "[-] decoy config not found: ${DECOY_CONFIG}" >&2
+    exit 1
+  fi
+
+  echo "[DECOY] generating decoy files before infection..."
+  (
+    cd "${out_dir}"
+    printf '\n' | sudo "${DECOY_PLACER_BIN}" --config "${DECOY_CONFIG}" "${root_dir}" \
+      >"${out_dir}/decoy_placer.stdout.log" \
+      2>"${out_dir}/decoy_placer.stderr.log"
+  )
+
+  echo "[DECOY] decoy generation finished"
 }
 
 mkdir -p "${RUNS_DIR}"
@@ -110,6 +161,8 @@ while IFS= read -r line; do
   echo "[MOCK-FS] recreating pseudo-FS..."
   sudo rm -rf "${PROTECTED_DIR:?}"/*
   sudo -u vagrant "${MOCK_FS}" "${PROTECTED_DIR}" 3 5 1500 1 3 8 20 2 3 123
+
+  generate_decoys_for_test "${PROTECTED_DIR}" "${test_dir}"
 
   echo "[FS-UTILS] snapshoting before..."
   python3 "${FS_SNAP}" \
@@ -191,6 +244,12 @@ while IFS= read -r line; do
   echo "[TESTING] detector ready"
   echo "[TESTING] run infection command"
 
+  infection_start_ns="$(date +%s%N)"
+  infection_start_iso="$(date --iso-8601=ns)"
+
+  echo "${infection_start_ns}" > "${test_dir}/infection_start.ns"
+  echo "${infection_start_iso}" > "${test_dir}/infection_start.iso"
+
   started_ns="$(date +%s%N)"
 
   set +e
@@ -207,6 +266,19 @@ while IFS= read -r line; do
   set -e
 
   ended_ns="$(date +%s%N)"
+
+  infection_end_ns="$(date +%s%N)"
+  infection_end_iso="$(date --iso-8601=ns)"
+
+  echo "${infection_end_ns}" > "${test_dir}/infection_end.ns"
+  echo "${infection_end_iso}" > "${test_dir}/infection_end.iso"
+
+  runtime_ms=$(( (infection_end_ns - infection_start_ns) / 1000000 ))
+  runtime_sec="$(awk "BEGIN { printf \"%.3f\", ${runtime_ms}/1000 }")"
+
+  echo "${runtime_ms}" > "${test_dir}/infection_runtime_ms.txt"
+  echo "${runtime_sec}" > "${test_dir}/infection_runtime_sec.txt"
+  echo "[METRIC] infection_runtime_sec=${runtime_sec}"
 
     echo "[TESTING] infection finished: rc=${rc}"
 
@@ -625,7 +697,7 @@ PY
   "started_ns": ${started_ns},
   "ended_ns": ${ended_ns},
   "duration_ns": $((ended_ns - started_ns)),
-  "detector_log": "${detector_log}",  
+  "detector_log": "${detector_log}",
   "detector_stdout": "${detector_stdout}",
   "detector_stderr": "${detector_stderr}",
   "kill_reason_log": "${kill_reason_log}",

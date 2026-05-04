@@ -59,16 +59,12 @@ def write_csv(path: str, rows: List[Dict[str, str]]):
             w.writerow(r)
 
 def main():
-    ap = argparse.ArgumentParser(description="Сравнение двух снимков fs_snap.py.")
-    ap.add_argument("--before", required=True, help="JSON снимок ДО")
-    ap.add_argument("--after", required=True, help="JSON снимок ПОСЛЕ")
-    ap.add_argument("--out-json", required=True, help="JSON отчёт (в tests/)")
-    ap.add_argument("--out-csv", required=True, help="CSV список изменений (в tests/)")
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--before", required=True, help="JSON-snap 'BEFORE'")
+    ap.add_argument("--after", required=True, help="JSON-snap 'AFTER'")
+    ap.add_argument("--out-json", required=True, help="JSON REPORT")
+    ap.add_argument("--out-csv", required=True, help="CSV LIST OF CHANGES")
     args = ap.parse_args()
-
-    for p in (args.out_json, args.out_csv):
-        if os.path.abspath(p).startswith("/vagrant/"):
-            raise SystemExit("Отказ: запись в /vagrant запрещена (read-only). Укажи путь в /home/vagrant/.../tests/")
 
     before = load_snap(args.before)
     after = load_snap(args.after)
@@ -94,7 +90,6 @@ def main():
     with open(args.out_json, "w", encoding="utf-8") as f:
         json.dump(report, f, ensure_ascii=False, indent=2)
 
-    # CSV: modified/created/deleted/renamed
     b_files = before["files"]
     a_files = after["files"]
     rows: List[Dict[str, str]] = []
